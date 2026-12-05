@@ -744,6 +744,9 @@ func (s *Service) ListServices(ctx context.Context) ([]ServiceStatus, error) {
 		docHost, docPort = serviceEndpoint(globalConfig.GetInfinityConfig().URI, 0)
 	} else if docEngineImpl.GetType() == "elasticsearch" {
 		docHost, docPort = serviceEndpoint(globalConfig.GetElasticsearchConfig().Hosts, 0)
+	} else if docEngineImpl.GetType() == "pgvector" {
+		pgConfig := globalConfig.GetPGVectorConfig()
+		docHost, docPort = pgConfig.Host, pgConfig.Port
 	}
 	err := docEngineImpl.Ping(ctx)
 	if err == nil {

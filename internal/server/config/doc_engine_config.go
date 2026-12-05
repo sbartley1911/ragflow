@@ -30,6 +30,7 @@ type DocEngineConfig struct {
 	SeekDB    OceanBaseConfig     `mapstructure:"seekdb"`
 	SereneDB  SereneDBConfig      `mapstructure:"serenedb"`
 	Vastbase  VastbaseConfig      `mapstructure:"vastbase"`
+	PGVector  PGVectorConfig      `mapstructure:"pgvector"`
 }
 
 // OceanBaseConfig mirrors the existing oceanbase/seekdb service_conf.yaml
@@ -98,6 +99,16 @@ type VastbaseConfig struct {
 	SSLMode string `mapstructure:"ssl_mode"`
 }
 
+// PGVectorConfig connects the plain PostgreSQL document engine.
+type PGVectorConfig struct {
+	Host     string `mapstructure:"host"`
+	Port     int    `mapstructure:"port"`
+	User     string `mapstructure:"user"`
+	Password string `mapstructure:"password"`
+	DBName   string `mapstructure:"db_name"`
+	SSLMode  string `mapstructure:"ssl_mode"`
+}
+
 // ParseDocEngineConfig reads every document-engine section from the
 // service configuration into the doc engine settings.
 func (c *Config) ParseDocEngineConfig(v *viper.Viper) error {
@@ -107,7 +118,38 @@ func (c *Config) ParseDocEngineConfig(v *viper.Viper) error {
 	c.parseOceanBaseConfig(v, "seekdb", &c.docEngine.SeekDB)
 	c.parseSereneDBConfig(v)
 	c.parseVastbaseConfig(v)
+	c.parsePGVectorConfig(v)
 	return nil
+}
+
+func (c *Config) parsePGVectorConfig(v *viper.Viper) {
+	p := &c.docEngine.PGVector
+	p.Host, p.Port, p.User, p.DBName = "localhost", 5432, "ragflow", "ragflow"
+	if v.IsSet("pgvector.host") {
+		p.Host = v.GetString("pgvector.host")
+	}
+	if v.IsSet("pgvector.port") {
+		p.Port = v.GetInt("pgvector.port")
+	}
+	if v.IsSet("pgvector.user") {
+		p.User = v.GetString("pgvector.user")
+	}
+	if v.IsSet("pgvector.password") {
+		p.Password = v.GetString("pgvector.password")
+	}
+	if v.IsSet("pgvector.db_name") {
+		p.DBName = v.GetString("pgvector.db_name")
+	}
+	if v.IsSet("pgvector.ssl_mode") {
+		p.SSLMode = v.GetString("pgvector.ssl_mode")
+	}
+}
+
+func (c *Config) GetPGVectorConfig() PGVectorConfig { return c.docEngine.PGVector }
+
+func (p PGVectorConfig) ExportConfigs() map[string]interface{} {
+	return map[string]interface{}{"host": p.Host, "port": p.Port, "user": p.User,
+		"password": p.Password, "db_name": p.DBName, "ssl_mode": p.SSLMode}
 }
 
 func (c *Config) parseVastbaseConfig(v *viper.Viper) {
