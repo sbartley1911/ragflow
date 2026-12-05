@@ -208,6 +208,8 @@ func GetAllConfigs() ([]map[string]interface{}, error) {
 	case "vastbase":
 		vastbaseConfig := globalConfig.GetVastbaseConfig()
 		allConfigs = append(allConfigs, vastbaseConfig.ExportConfigs())
+	case "pgvector":
+		allConfigs = append(allConfigs, globalConfig.GetPGVectorConfig().ExportConfigs())
 	default:
 		return nil, fmt.Errorf("not supported doc engine: %s", docEngineType)
 	}

@@ -36,6 +36,7 @@ const (
 	EngineSeekDB        EngineType = "seekdb"
 	EngineSereneDB      EngineType = "serenedb"
 	EngineVastbase      EngineType = "vastbase"
+	EnginePGVector      EngineType = "pgvector"
 )
 
 // DocEngine document storage engine interface
@@ -118,6 +119,9 @@ func IsOceanBaseFamily(engineName string) bool {
 func IsVastbase(engineName string) bool {
 	return engineName == string(EngineVastbase)
 }
+
+// IsPGVector reports the plain PostgreSQL document engine.
+func IsPGVector(engineName string) bool { return engineName == string(EnginePGVector) }
 
 type MessageQueue interface {
 	Init() error

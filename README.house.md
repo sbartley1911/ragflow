@@ -81,3 +81,63 @@ checks that every such section is empty, removes it with `objcopy`, and then
 performs the existing re2 symbol rename. It refuses to remove a section with
 content. The downloaded native libraries and tokenizer assets remain local
 build inputs and are not committed.
+
+## Document engine pgvector
+
+Set `DOC_ENGINE=pgvector`. The `pgvector` block in
+`docker/service_conf.yaml.template` takes `host`, `port`, `user`, `password`,
+`db_name`, and `ssl_mode`. Supply the password through the environment. The
+engine starts only when PostgreSQL has both `vector` and `pg_textsearch`
+installed. The server must preload `pg_textsearch` with
+`shared_preload_libraries=pg_textsearch` before `CREATE EXTENSION`.
+`PGVECTOR_POOL_SIZE` and `PGVECTOR_MAX_OVERFLOW` control the document engine's
+connection pool (defaults: 50 and 100).
+
+Chunk embedding columns use `vector(N)` through 2,000 dimensions and
+`halfvec(N)` through 4,000, with cosine HNSW indexes. Larger vectors are
+rejected. The house embedding model uses 1,536 dimensions. The engine sets
+`hnsw.iterative_scan=strict_order` with `SET LOCAL` inside each read
+transaction, so a pooled connection cannot lose the setting for filtered KNN.
+It also sets `default_text_search_config=simple` in that transaction. KNN
+queries set `enable_seqscan=off` locally so a selective `kb_id` predicate
+does not replace HNSW with a sequential scan; the setting ends with the
+transaction.
+
+Each of the seven tokenized chunk text fields has a separate BM25 index with
+`text_config='simple'`. Queries name their indexes with
+`to_bm25query(text, index_name)` and negate the `<@>` result to produce a
+positive score for the existing weighted fusion. The memory-table text path
+continues to use PostgreSQL `to_tsquery('simple', ...)` and `ts_rank`.
+See pg_textsearch v1.6.0 README sections [Querying], [Boolean Filtering],
+[Pre-filtering and Post-filtering], [Indexing], [Explicit Queries], and
+[Limitations] for the operator and index requirements.
+
+On the RSI-219 replica, set `RAGFLOW_TEST_PGVECTOR_HOST` (and optionally
+`RAGFLOW_TEST_PGVECTOR_PORT`, `_USER`, `_PASSWORD`, `_DBNAME`) and run
+`./build.sh --test-integration ./internal/engine/pgvector`. The integration
+test uses the PostgreSQL 18 replica, creates a temporary chunk table, and
+checks BM25, vector, fusion, metadata, update, delete and pagination paths.
+A local 50,000-row synthetic insert of 1,536-dimensional vectors took 19.981 s
+(about 2,502 rows/s). The HNSW build took 20.869 s; seven BM25 builds
+took 2.621 s total. The relation including TOAST and indexes was 560 MB
+(about 11.5 KB per row); HNSW occupied 132 MB and the seven BM25 indexes
+about 24 MB. The test text was only two to three tokens per field, so this
+understates storage for the planned 30 KB/chunk corpus. The 10-of-50,000
+filtered engine searches returned all ten rows: vector 26 ms and BM25 55 ms
+in the latest local sandbox run. Parameterized
+EXPLAIN showed HNSW for filtered and unfiltered vector scans and BM25 for
+the filtered text scan; output is in the RSI-223 evidence.
+The replica also created `pg_trgm` and ran `similarity('ragflow', 'ragflows')`;
+the engine adds no trigram search path. The p2 REST suite used placeholder
+model keys and the same offline model setup plugin as the Elasticsearch
+baseline. It recorded 197 passed, 4 failed, 5 errors, 30 skipped, 80
+deselected and 2 xfailed; the per-case outcome list matched Elasticsearch
+exactly. Failures and errors were the same model and ingestion cases as the
+baseline.
+
+[Querying]: https://github.com/timescale/pg_textsearch/tree/v1.6.0#querying
+[Boolean Filtering]: https://github.com/timescale/pg_textsearch/tree/v1.6.0#boolean-filtering
+[Pre-filtering and Post-filtering]: https://github.com/timescale/pg_textsearch/tree/v1.6.0#pre-filtering-and-post-filtering
+[Indexing]: https://github.com/timescale/pg_textsearch/tree/v1.6.0#indexing
+[Explicit Queries]: https://github.com/timescale/pg_textsearch/tree/v1.6.0#explicit-queries
+[Limitations]: https://github.com/timescale/pg_textsearch/tree/v1.6.0#limitations

@@ -102,6 +102,13 @@ vastbase:
   # (disable on loopback, verify-full otherwise). docker/.env sets disable
   # explicitly for the bundled private-network deployment.
   ssl_mode: '${VB_SSL_MODE:-}'
+pgvector:
+  host: '${PGVECTOR_HOST:-localhost}'
+  port: ${PGVECTOR_PORT:-5432}
+  user: '${PGVECTOR_USER:-ragflow}'
+  password: '${PGVECTOR_PASSWORD:-}'
+  db_name: '${PGVECTOR_DBNAME:-ragflow}'
+  ssl_mode: '${PGVECTOR_SSL_MODE:-}'
 kvrocks:
   db: 1
   username: '${KVROCKS_USERNAME:-}'

@@ -26,6 +26,7 @@ import (
 	"ragflow/internal/engine/infinity"
 	"ragflow/internal/engine/nats"
 	"ragflow/internal/engine/oceanbase"
+	"ragflow/internal/engine/pgvector"
 	"ragflow/internal/engine/serenedb"
 	"ragflow/internal/engine/vastbase"
 	"ragflow/internal/server"
@@ -66,6 +67,8 @@ func InitDocEngine(ctx context.Context) error {
 			globalEngine, err = serenedb.NewEngine(globalConfig.GetSereneDBConfig())
 		case "vastbase":
 			globalEngine, err = vastbase.NewEngine(globalConfig.GetVastbaseConfig())
+		case "pgvector":
+			globalEngine, err = pgvector.NewEngine(globalConfig.GetPGVectorConfig())
 		default:
 			err = fmt.Errorf("unsupported doc engine type: %s", engineType)
 		}
