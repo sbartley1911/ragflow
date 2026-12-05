@@ -149,6 +149,13 @@ WORKDIR /ragflow
 # runner shares the host Docker daemon, so the mount persists across jobs/replicas).
 ENV GOMODCACHE=/root/.cache/gomod GOCACHE=/root/.cache/gobuild
 
+# Use the current Go 1.27 patch for the server binary. Verify upstream bytes.
+ADD https://go.dev/dl/go1.27.4.linux-amd64.tar.gz /tmp/go1.27.4.linux-amd64.tar.gz
+RUN echo '7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840  /tmp/go1.27.4.linux-amd64.tar.gz' | sha256sum -c - && \
+    rm -rf /usr/local/go && tar -xzf /tmp/go1.27.4.linux-amd64.tar.gz -C /usr/local && \
+    rm /tmp/go1.27.4.linux-amd64.tar.gz && /usr/local/go/bin/go version
+ENV PATH=/usr/local/go/bin:$PATH
+
 # Cache Go modules BEFORE copying source (mirrors the Dockerfile_ci fix):
 # copy only the manifests, download the full module graph into a persistent
 # BuildKit cache mount, then bring in source. GOMODCACHE/GOCACHE are pinned to the
