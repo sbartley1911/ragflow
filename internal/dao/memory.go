@@ -272,6 +272,7 @@ func (dao *MemoryDAO) GetWithOwnerNameByID(ctx context.Context, db *gorm.DB, id 
 		LEFT JOIN user u ON m.tenant_id = u.id
 		WHERE m.id = ?
 	`
+	querySQL = userTableSQL(db, querySQL)
 
 	var rawResult struct {
 		entity.Memory
@@ -365,6 +366,7 @@ func (dao *MemoryDAO) GetByFilter(ctx context.Context, db *gorm.DB, userID strin
 		%s
 		ORDER BY m.create_time DESC
 	`, whereClause)
+	querySQL = userTableSQL(db, querySQL)
 	queryArgs := args
 	if pageSize > 0 {
 		querySQL += " LIMIT ? OFFSET ?"

@@ -25,7 +25,18 @@ import (
 
 // DatabaseConfig database configuration
 type DatabaseConfig struct {
-	MySQL MySQLConfig `mapstructure:"mysql"`
+	MySQL    MySQLConfig    `mapstructure:"mysql"`
+	Postgres PostgresConfig `mapstructure:"postgres"`
+}
+
+type PostgresConfig struct {
+	DatabaseName   string `mapstructure:"name"`
+	User           string `mapstructure:"user"`
+	Password       string `mapstructure:"password"`
+	Host           string `mapstructure:"host"`
+	Port           int    `mapstructure:"port"`
+	SSLMode        string `mapstructure:"ssl_mode"`
+	MaxConnections int    `mapstructure:"max_connections"`
 }
 
 type MySQLConfig struct {
@@ -48,6 +59,8 @@ func (c *Config) ParseDatabaseConfig(v *viper.Viper) error {
 	switch databaseType {
 	case "mysql":
 		c.parseMySQLConfig(v)
+	case "postgres":
+		c.parsePostgresConfig(v)
 	case "oceanbase":
 		c.parseOceanBaseDatabaseConfig(v)
 	default:
@@ -154,6 +167,28 @@ func (c *Config) parseMySQLConfig(v *viper.Viper) {
 
 func (c *Config) GetMySQLConfig() MySQLConfig {
 	return c.database.MySQL
+}
+
+func (c *Config) parsePostgresConfig(v *viper.Viper) {
+	c.database.Postgres = PostgresConfig{
+		DatabaseName: "rag_flow", Host: "localhost", Port: 5432,
+		SSLMode: "verify-full", MaxConnections: 100,
+	}
+	if sub := v.Sub("postgres"); sub != nil {
+		_ = sub.Unmarshal(&c.database.Postgres)
+	}
+}
+
+func (c *Config) GetPostgresConfig() PostgresConfig {
+	return c.database.Postgres
+}
+
+func (p *PostgresConfig) ExportConfigs() map[string]interface{} {
+	return map[string]interface{}{
+		"host": p.Host, "port": p.Port, "database_name": p.DatabaseName,
+		"username": p.User, "password": p.Password, "ssl_mode": p.SSLMode,
+		"max_connections": p.MaxConnections,
+	}
 }
 
 func (m *MySQLConfig) ExportConfigs() map[string]interface{} {

@@ -56,7 +56,11 @@ func applyUserCanvasTagFilter(ctx context.Context, db *gorm.DB, query *gorm.DB, 
 			continue
 		}
 		pattern := "(^|,)[[:space:]]*" + regexp.QuoteMeta(tag) + "[[:space:]]*(,|$)"
-		cond := db.WithContext(ctx).Where("user_canvas.tags REGEXP ?", pattern)
+		operator := "REGEXP"
+		if db.Dialector.Name() == "postgres" {
+			operator = "~*"
+		}
+		cond := db.WithContext(ctx).Where("user_canvas.tags "+operator+" ?", pattern)
 		if !hasTag {
 			tagQuery = tagQuery.Where(cond)
 			hasTag = true
@@ -241,7 +245,11 @@ func (dao *UserCanvasDAO) GetList(ctx context.Context, db *gorm.DB, tenantID str
 		query = query.Where("id = ?", id)
 	}
 	if title != "" {
-		query = query.Where("title = ?", title)
+		condition := "title = ?"
+		if db.Dialector.Name() == "postgres" {
+			condition = "LOWER(title) = LOWER(?)"
+		}
+		query = query.Where(condition, title)
 	}
 	if canvasCategory != "" {
 		query = query.Where("canvas_category = ?", canvasCategory)
@@ -313,7 +321,7 @@ func (dao *UserCanvasDAO) ListByTenantIDs(ctx context.Context, db *gorm.DB, owne
 
 	// Canvases owned by any of the ownerIDs that are "team"-permission, plus all owned by userID.
 	base := db.WithContext(ctx).Model(&entity.UserCanvas{}).
-		Select(`user_canvas.id,
+		Select(userTableSQL(db, `user_canvas.id,
 		user_canvas.avatar,
 		user_canvas.title,
 		user_canvas.description,
@@ -326,8 +334,8 @@ func (dao *UserCanvasDAO) ListByTenantIDs(ctx context.Context, db *gorm.DB, owne
 		user_canvas.canvas_category,
 		user_canvas.tags,
 		user_canvas.create_time,
-		user_canvas.update_time`).
-		Joins("LEFT JOIN user ON user_canvas.user_id = user.id").
+		user_canvas.update_time`)).
+		Joins(userTableSQL(db, "LEFT JOIN user ON user_canvas.user_id = user.id")).
 		Where("user_canvas.user_id IN ?", ownerIDs).
 		Where(
 			db.WithContext(ctx).Where("user_canvas.permission = ?", "team").
@@ -343,7 +351,11 @@ func (dao *UserCanvasDAO) ListByTenantIDs(ctx context.Context, db *gorm.DB, owne
 
 	if keywords != "" {
 		like := "%" + keywords + "%"
-		base = base.Where("user_canvas.title LIKE ? OR user_canvas.tags LIKE ?", like, like)
+		condition := "user_canvas.title LIKE ? OR user_canvas.tags LIKE ?"
+		if db.Dialector.Name() == "postgres" {
+			condition = "user_canvas.title ILIKE ? OR user_canvas.tags ILIKE ?"
+		}
+		base = base.Where(condition, like, like)
 	}
 	base = applyUserCanvasTagFilter(ctx, db, base, tags)
 
@@ -405,9 +417,9 @@ func (dao *UserCanvasDAO) GetOwnerFilter(ctx context.Context, db *gorm.DB, owner
 	}
 	var items []*OwnerFilterItem
 	err := visibleToUserScope(db.WithContext(ctx), ownerIDs, userID).
-		Select("user_canvas.user_id AS id, user.nickname AS label, COUNT(user_canvas.id) AS count").
-		Joins("LEFT JOIN user ON user_canvas.user_id = user.id").
-		Group("user_canvas.user_id, user.nickname").
+		Select(userTableSQL(db, "user_canvas.user_id AS id, user.nickname AS label, COUNT(user_canvas.id) AS count")).
+		Joins(userTableSQL(db, "LEFT JOIN user ON user_canvas.user_id = user.id")).
+		Group(userTableSQL(db, "user_canvas.user_id, user.nickname")).
 		Scan(&items).Error
 	return items, err
 }

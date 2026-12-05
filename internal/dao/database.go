@@ -18,12 +18,16 @@ package dao
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"ragflow/internal/common"
 	"ragflow/internal/entity"
 	"ragflow/internal/entity/models"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +38,7 @@ import (
 	gormLogger "gorm.io/gorm/logger"
 
 	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/migrator"
 	"gorm.io/gorm/schema"
@@ -42,6 +47,14 @@ import (
 var DB *gorm.DB
 var modelProviderManager *models.ProviderManager
 var modelProviderManagerMu sync.Mutex
+var userIdentifier = regexp.MustCompile(`\buser\b`)
+
+func userTableSQL(db *gorm.DB, sql string) string {
+	if db.Dialector.Name() == "postgres" {
+		return userIdentifier.ReplaceAllString(sql, `"user"`)
+	}
+	return sql
+}
 
 // migrationAwareDialector hands out a namedIndexMigrator instead of the stock
 // one.
@@ -114,19 +127,53 @@ func (m namedIndexMigrator) MigrateColumnUnique(dst interface{}, field *schema.F
 	return m.Migrator.MigrateColumnUnique(dst, field, columnType)
 }
 
+// postgresDialector maps MySQL column tags only when PostgreSQL builds DDL.
+// The entity tags and the MySQL dialector remain unchanged.
+type postgresDialector struct{ *postgres.Dialector }
+
+func (d postgresDialector) DataTypeOf(field *schema.Field) string {
+	switch strings.ToLower(field.TagSettings["TYPE"]) {
+	case "longtext":
+		return "text"
+	case "datetime":
+		return "timestamp"
+	case "json":
+		return "jsonb"
+	}
+	return d.Dialector.DataTypeOf(field)
+}
+
+func (d postgresDialector) Migrator(db *gorm.DB) gorm.Migrator {
+	return postgres.Migrator{Migrator: migrator.Migrator{Config: migrator.Config{
+		DB: db, Dialector: d, CreateIndexAfterCreateTable: true,
+	}}}
+}
+
 // InitDB initialize database connection
 func InitDB(ctx context.Context, migrateDB bool) error {
 	globalConfig := server.GetConfig()
-	databaseConfig := globalConfig.GetMySQLConfig()
-
-	dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=%s&parseTime=True&loc=Local",
-		databaseConfig.User,
-		databaseConfig.Password,
-		databaseConfig.Host,
-		databaseConfig.Port,
-		databaseConfig.DatabaseName,
-		databaseConfig.Charset,
-	)
+	var dialector gorm.Dialector
+	var maxConnections int
+	var staleTimeout int
+	if globalConfig.DatabaseType() == "postgres" {
+		pg := globalConfig.GetPostgresConfig()
+		uri := url.URL{Scheme: "postgres", User: url.UserPassword(pg.User, pg.Password),
+			Host: net.JoinHostPort(pg.Host, fmt.Sprint(pg.Port)), Path: "/" + pg.DatabaseName}
+		query := uri.Query()
+		query.Set("sslmode", pg.SSLMode)
+		uri.RawQuery = query.Encode()
+		dialector = postgresDialector{Dialector: postgres.Open(uri.String()).(*postgres.Dialector)}
+		maxConnections = pg.MaxConnections
+		staleTimeout = 300
+	} else {
+		mysqlConfig := globalConfig.GetMySQLConfig()
+		dsn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=%s&parseTime=True&loc=Local",
+			mysqlConfig.User, mysqlConfig.Password, mysqlConfig.Host, mysqlConfig.Port,
+			mysqlConfig.DatabaseName, mysqlConfig.Charset)
+		dialector = newMigrationAwareDialector(dsn)
+		maxConnections = mysqlConfig.MaxConnections
+		staleTimeout = mysqlConfig.StaleTimeout
+	}
 
 	// Set log level
 	var gormLogLevel gormLogger.LogLevel
@@ -138,7 +185,7 @@ func InitDB(ctx context.Context, migrateDB bool) error {
 
 	// Connect to database
 	var err error
-	DB, err = gorm.Open(newMigrationAwareDialector(dsn), &gorm.Config{
+	DB, err = gorm.Open(dialector, &gorm.Config{
 		Logger: gormLogger.Default.LogMode(gormLogLevel),
 		NowFunc: func() time.Time {
 			return time.Now().Local()
@@ -156,9 +203,9 @@ func InitDB(ctx context.Context, migrateDB bool) error {
 	}
 
 	// Set connection pool
-	sqlDB.SetMaxIdleConns(databaseConfig.MaxConnections)
-	sqlDB.SetMaxOpenConns(databaseConfig.MaxConnections)
-	sqlDB.SetConnMaxLifetime(time.Duration(databaseConfig.StaleTimeout) * time.Second)
+	sqlDB.SetMaxIdleConns(maxConnections)
+	sqlDB.SetMaxOpenConns(maxConnections)
+	sqlDB.SetConnMaxLifetime(time.Duration(staleTimeout) * time.Second)
 
 	// Auto migrate all dataModels
 	dataModels := []interface{}{
@@ -238,24 +285,31 @@ func InitDB(ctx context.Context, migrateDB bool) error {
 				return fmt.Errorf("failed to migrate model %T: %w", m, err)
 			}
 		}
+		if globalConfig.DatabaseType() == "postgres" {
+			if err = migratePostgresIndexes(ctx, DB); err != nil {
+				return fmt.Errorf("failed to migrate PostgreSQL indexes: %w", err)
+			}
+		}
 		common.Info("Database schema migrated successfully")
 
 		// Split the conversation message and reference payloads out of their
 		// parent tables. It has to run after AutoMigrate, which unlike
 		// RunMigrations creates the child tables this backfill writes to.
-		if err = migrateConversationHistory(ctx, DB); err != nil {
-			return fmt.Errorf("failed to migrate conversation history: %w", err)
-		}
-		// Drop the retired raptor and graphrag sections from the dataset parser
-		// configs. It runs after the conversation split because the two steps
-		// share one version marker: this step's version sorts above the split's
-		// v1.0.0-rc1, so marking it earlier would skip a split that has not run.
-		if err = migrateKnowledgebaseParserConfig(ctx, DB); err != nil {
-			return fmt.Errorf("failed to migrate knowledgebase parser config: %w", err)
-		}
+		if globalConfig.DatabaseType() != "postgres" {
+			if err = migrateConversationHistory(ctx, DB); err != nil {
+				return fmt.Errorf("failed to migrate conversation history: %w", err)
+			}
+			// Drop the retired raptor and graphrag sections from the dataset parser
+			// configs. It runs after the conversation split because the two steps
+			// share one version marker: this step's version sorts above the split's
+			// v1.0.0-rc1, so marking it earlier would skip a split that has not run.
+			if err = migrateKnowledgebaseParserConfig(ctx, DB); err != nil {
+				return fmt.Errorf("failed to migrate knowledgebase parser config: %w", err)
+			}
 
-		if err = migrateTenantModelMaxTokens(ctx, DB); err != nil {
-			return fmt.Errorf("failed to backfill tenant model max_tokens: %w", err)
+			if err = migrateTenantModelMaxTokens(ctx, DB); err != nil {
+				return fmt.Errorf("failed to backfill tenant model max_tokens: %w", err)
+			}
 		}
 	} else {
 		if err = migrateIngestionLogRunIdentity(ctx, DB); err != nil {
@@ -355,6 +409,14 @@ func autoMigrateSafely(ctx context.Context, db *gorm.DB, model interface{}) erro
 	err := db.WithContext(ctx).AutoMigrate(model)
 	if err == nil {
 		return nil
+	}
+	var pgErr interface{ SQLState() string }
+	if errors.As(err, &pgErr) {
+		switch pgErr.SQLState() {
+		case "42701", "42P07", "42704", "42703", "23502":
+			common.Warn("PostgreSQL migration object already converged or contains existing NULL rows", zap.String("sqlstate", pgErr.SQLState()))
+			return nil
+		}
 	}
 
 	// Check if error is MySQL duplicate index error (Error 1061)

@@ -719,6 +719,19 @@ func (s *Service) ListServices(ctx context.Context) ([]ServiceStatus, error) {
 	case "mysql":
 		mysqlStatus := s.getMySQLStatus(ctx)
 		results = append(results, mysqlStatus)
+	case "postgres":
+		postgresConfig := globalConfig.GetPostgresConfig()
+		startTime := time.Now()
+		sqlDB, err := dao.DB.DB()
+		status := "alive"
+		message := ""
+		if err == nil {
+			err = sqlDB.PingContext(ctx)
+		}
+		if err != nil {
+			status, message = "timeout", err.Error()
+		}
+		results = append(results, newServiceStatus("database", "postgres", postgresConfig.Host, postgresConfig.Port, status, startTime, message))
 	default:
 		mysqlConfig := globalConfig.GetMySQLConfig()
 		results = append(results, newServiceStatus("database", databaseType, mysqlConfig.Host, mysqlConfig.Port, "not available", time.Now(), "not supported database type"))

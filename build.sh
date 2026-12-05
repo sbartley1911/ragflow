@@ -562,6 +562,22 @@ build_cpp() {
     local tok_a="$BUILD_DIR/librag_tokenizer_c_api.a"
     local rename_map="$BUILD_DIR/re2_rename.map"
     if command -v objcopy >/dev/null 2>&1; then
+        # Go 1.27 rejects LLVM linker-options sections in archives named by
+        # #cgo LDFLAGS (cmd/go/internal/work/security.go:1204). Clang emits
+        # empty sections here; refuse to discard any section with content.
+        local sections
+        sections="$(readelf -SW "$tok_a")" || return 1
+        if ! printf '%s\n' "$sections" | awk '
+            $0 ~ /\.linker-options/ {
+                for (i = 1; i <= NF; i++) {
+                    if ($i == ".linker-options" && $(i+4) !~ /^0+$/) exit 1
+                }
+            }
+        '; then
+            echo -e "${RED}Error: non-empty .linker-options section in $tok_a${NC}" >&2
+            return 1
+        fi
+        objcopy --remove-section=.linker-options "$tok_a"
         nm "$tok_a" \
             | awk '$2 ~ /^[TDBRWtdbrwiIVv]$/ && $3 ~ /^_ZN3re2|_ZNK3re2|_ZTVN3re2|_ZTIN3re2|_ZTSN3re2/ { print $3" ragtokre2_"$3 }' \
             | sort -u > "$rename_map"
@@ -570,7 +586,8 @@ build_cpp() {
             echo -e "${GREEN}✓ Renamed $(wc -l < "$rename_map") tokenizer re2 symbols into private namespace (ragtokre2_)${NC}"
         fi
     else
-        echo -e "${YELLOW}Warning: objcopy not found, skipping re2 symbol rename (re2 collision with onnxruntime may cause SIGSEGV)${NC}"
+        echo -e "${RED}Error: objcopy is required to remove LLVM linker options and rename re2 symbols${NC}" >&2
+        return 1
     fi
 
     echo -e "${GREEN}✓ C++ static library built successfully${NC}"

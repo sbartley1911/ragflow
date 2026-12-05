@@ -55,12 +55,12 @@ func (dao *SearchDAO) ListByTenantIDs(ctx context.Context, db *gorm.DB, tenantID
 
 	// Build query with join to user table for nickname and avatar
 	query := db.WithContext(ctx).Model(&entity.Search{}).
-		Select(`
+		Select(userTableSQL(db, `
 			search.*,
 			user.nickname,
 			user.avatar as tenant_avatar
-		`).
-		Joins("LEFT JOIN user ON search.tenant_id = user.id")
+		`)).
+		Joins(userTableSQL(db, "LEFT JOIN user ON search.tenant_id = user.id"))
 
 	if len(tenantIDs) > 0 {
 		query = query.Where("(search.tenant_id IN ? OR search.tenant_id = ?) AND search.status = ?", tenantIDs, userID, "1")
@@ -107,12 +107,12 @@ func (dao *SearchDAO) ListByOwnerIDs(ctx context.Context, db *gorm.DB, ownerIDs 
 
 	// Build query with join to user table for nickname and avatar
 	query := db.WithContext(ctx).Model(&entity.Search{}).
-		Select(`
+		Select(userTableSQL(db, `
 			search.*,
 			user.nickname,
 			user.avatar as tenant_avatar
-		`).
-		Joins("LEFT JOIN user ON search.tenant_id = user.id").
+		`)).
+		Joins(userTableSQL(db, "LEFT JOIN user ON search.tenant_id = user.id")).
 		Where("(search.tenant_id IN ? OR search.tenant_id = ?) AND search.status = ?", ownerIDs, userID, "1")
 
 	// Apply keyword filter
@@ -165,7 +165,7 @@ func (dao *SearchDAO) GetByID(ctx context.Context, db *gorm.DB, id string) (*ent
 func (dao *SearchDAO) GetDetailByID(ctx context.Context, db *gorm.DB, searchID string) (*SearchDetailRow, error) {
 	var detail SearchDetailRow
 	err := db.WithContext(ctx).Table("search").
-		Select(`
+		Select(userTableSQL(db, `
 			search.id,
 			search.avatar,
 			search.tenant_id,
@@ -176,8 +176,8 @@ func (dao *SearchDAO) GetDetailByID(ctx context.Context, db *gorm.DB, searchID s
 			search.update_time,
 			user.nickname,
 			user.avatar AS tenant_avatar
-		`).
-		Joins("JOIN user ON user.id = search.tenant_id AND user.status = ?", "1").
+		`)).
+		Joins(userTableSQL(db, "JOIN user ON user.id = search.tenant_id AND user.status = ?"), "1").
 		Where("search.id = ? AND search.status = ?", searchID, "1").
 		Scan(&detail).Error
 	if err != nil {
