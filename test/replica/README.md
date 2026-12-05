@@ -39,11 +39,13 @@ into either image stage.
 
 The password file is for this disposable sandbox instance; remove it when the
 container is removed. To test TLS 1.3, mount a server certificate and a private
-key readable by the container's postgres user, then append these options to
-`docker run`:
+key readable by the container's postgres user, then run a fresh container:
 
 ```sh
--v "$PWD/certs:/certs:ro" ragflow-pg-replica:18 \
+docker run -d --name ragflow-pg-replica-tls \
+  -e POSTGRES_PASSWORD_FILE=/run/secrets/db_password \
+  -v /tmp/ragflow-pg-password:/run/secrets/db_password:ro \
+  -v "$PWD/certs:/certs:ro" -p 5433:5432 ragflow-pg-replica:18 \
   -c shared_preload_libraries=pg_textsearch -c ssl=on \
   -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key \
   -c ssl_min_protocol_version=TLSv1.3 -c ssl_max_protocol_version=TLSv1.3
