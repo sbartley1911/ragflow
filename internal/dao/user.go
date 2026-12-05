@@ -94,7 +94,11 @@ func (dao *UserDAO) GetNicknamesByIDs(ctx context.Context, db *gorm.DB, ids []st
 // GetByEmail get user by email
 func (dao *UserDAO) GetByEmail(ctx context.Context, db *gorm.DB, email string) (*entity.User, error) {
 	var user entity.User
-	query := db.WithContext(ctx).Where("email = ?", email)
+	condition := "email = ?"
+	if db.Dialector.Name() == "postgres" {
+		condition = "LOWER(email) = LOWER(?)"
+	}
+	query := db.WithContext(ctx).Where(condition, email)
 	err := query.First(&user).Error
 	if err != nil {
 		return nil, err

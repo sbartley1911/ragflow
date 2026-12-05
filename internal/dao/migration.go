@@ -32,6 +32,11 @@ import (
 // RunMigrations runs all manual database migrations
 // These are migrations that cannot be handled by AutoMigrate alone
 func RunMigrations(ctx context.Context, db *gorm.DB) error {
+	if db.Dialector.Name() == "postgres" {
+		// The manual statements below repair MySQL schemas from prior releases.
+		// The house PostgreSQL database starts empty and has no such legacy rows.
+		return nil
+	}
 	// Check if tenant_llm table has composite primary key and migrate to ID primary key
 	if err := migrateTenantLLMPrimaryKey(ctx, db); err != nil {
 		return fmt.Errorf("failed to migrate tenant_llm primary key: %w", err)
@@ -86,6 +91,23 @@ func RunMigrations(ctx context.Context, db *gorm.DB) error {
 	}
 
 	common.Info("All manual migrations completed successfully")
+	return nil
+}
+
+// migratePostgresIndexes gives the fresh PostgreSQL schema the same
+// case-insensitive uniqueness that MySQL's default collation supplies.
+// PostgreSQL 18 cannot index a virtual generated column, so these are
+// expression indexes instead of knowledgebase.name_ci.
+func migratePostgresIndexes(ctx context.Context, db *gorm.DB) error {
+	for _, statement := range []string{
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_kb_tenant_lower_name_valid ON knowledgebase (tenant_id, lower(name)) WHERE status = '1'`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_canvas_user_category_lower_title ON user_canvas (user_id, canvas_category, lower(title)) WHERE title IS NOT NULL`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_user_lower_email ON "user" (lower(email))`,
+	} {
+		if err := db.WithContext(ctx).Exec(statement).Error; err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -722,6 +744,9 @@ func addColumnIfNotExists(ctx context.Context, db *gorm.DB, tableName, columnNam
 	common.Info("Adding column",
 		zap.String("table", tableName),
 		zap.String("column", columnName))
+	if db.Dialector.Name() == "postgres" {
+		columnDef = strings.ReplaceAll(columnDef, "LONGTEXT", "TEXT")
+	}
 	sql := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", tableName, columnName, columnDef)
 	return db.WithContext(ctx).Exec(sql).Error
 }
@@ -735,6 +760,15 @@ func addColumnIfNotExists(ctx context.Context, db *gorm.DB, tableName, columnNam
 // dereferences the unparsed Statement.Schema.
 func columnExists(ctx context.Context, db *gorm.DB, table, column string) (bool, error) {
 	var count int64
+	if db.Dialector.Name() == "postgres" {
+		if err := db.WithContext(ctx).Raw(`
+			SELECT COUNT(*) FROM information_schema.columns
+			WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?
+		`, table, column).Scan(&count).Error; err != nil {
+			return false, err
+		}
+		return count > 0, nil
+	}
 	if err := db.WithContext(ctx).Raw(`
 		SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
 		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?
@@ -895,9 +929,9 @@ func isDuplicateIndexErr(err error) bool {
 // duplicates remain.
 func renameDuplicateEmails(ctx context.Context, db *gorm.DB) error {
 	var duplicates []string
-	if err := db.WithContext(ctx).Raw(`
+	if err := db.WithContext(ctx).Raw(userTableSQL(db, `
 		SELECT email FROM user GROUP BY email HAVING COUNT(*) > 1
-	`).Scan(&duplicates).Error; err != nil {
+	`)).Scan(&duplicates).Error; err != nil {
 		return err
 	}
 	if len(duplicates) == 0 {
@@ -907,10 +941,10 @@ func renameDuplicateEmails(ctx context.Context, db *gorm.DB) error {
 	common.Warn("Renaming duplicate user emails before adding the unique index", zap.Int("addresses", len(duplicates)))
 	for _, email := range duplicates {
 		var ids []string
-		if err := db.WithContext(ctx).Raw(`
+		if err := db.WithContext(ctx).Raw(userTableSQL(db, `
 			SELECT id FROM user WHERE email = ?
 			ORDER BY is_superuser DESC, create_time ASC
-		`, email).Scan(&ids).Error; err != nil {
+		`), email).Scan(&ids).Error; err != nil {
 			return err
 		}
 		if len(ids) < 2 {

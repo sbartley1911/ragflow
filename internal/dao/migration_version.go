@@ -63,7 +63,11 @@ func GetDatabaseMigrationVersion(ctx context.Context, db *gorm.DB) (string, erro
 	}
 
 	var value string
-	err := scoped.Raw("SELECT `value` FROM `system_settings` WHERE `name` = ?", migrationDBVersionMarker).Row().Scan(&value)
+	query := "SELECT `value` FROM `system_settings` WHERE `name` = ?"
+	if db.Dialector.Name() == "postgres" {
+		query = `SELECT "value" FROM "system_settings" WHERE "name" = ?`
+	}
+	err := scoped.Raw(query, migrationDBVersionMarker).Row().Scan(&value)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", nil

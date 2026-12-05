@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 
 	"gorm.io/gorm"
 
@@ -182,8 +183,14 @@ func updateConversationHistory(ctx context.Context, db *gorm.DB, messageTable, r
 		values := messageValues(fields)
 		values["conversation_id"], values["position"] = conversationID, position
 		// A reserved answer slot cannot overwrite a later question.
-		if err := db.WithContext(ctx).Table(messageTable).Create(values).Error; err != nil {
-			return err
+		if db.Dialector.Name() == "postgres" {
+			if err := insertHistoryRowPostgres(ctx, db, messageTable, values); err != nil {
+				return err
+			}
+		} else {
+			if err := db.WithContext(ctx).Table(messageTable).Create(values).Error; err != nil {
+				return err
+			}
 		}
 	}
 	if update.AppendReference {
@@ -194,6 +201,9 @@ func updateConversationHistory(ctx context.Context, db *gorm.DB, messageTable, r
 		row := map[string]interface{}{"conversation_id": conversationID, "position": position, "reference": string(raw)}
 		if update.Message != nil {
 			row["message_position"] = position
+		}
+		if db.Dialector.Name() == "postgres" {
+			return insertHistoryRowPostgres(ctx, db, referenceTable, row)
 		}
 		return db.WithContext(ctx).Table(referenceTable).Create(row).Error
 	}
@@ -335,7 +345,36 @@ func createHistory(ctx context.Context, db *gorm.DB, table, kind, conversationID
 	if len(rows) == 0 {
 		return nil
 	}
+	if db.Dialector.Name() == "postgres" {
+		for _, row := range rows {
+			if err := insertHistoryRowPostgres(ctx, db, table, row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	return db.WithContext(ctx).Table(table).CreateInBatches(rows, 100).Error
+}
+
+// GORM's map insert asks sql.Result.LastInsertId for a table without an
+// auto-increment key. pgx does not support that method. These history tables
+// use the supplied (conversation_id, position) key instead.
+func insertHistoryRowPostgres(ctx context.Context, db *gorm.DB, table string, values map[string]interface{}) error {
+	columns := make([]string, 0, len(values))
+	for column := range values {
+		columns = append(columns, column)
+	}
+	sort.Strings(columns)
+	quoted := make([]string, len(columns))
+	placeholders := make([]string, len(columns))
+	args := make([]interface{}, len(columns))
+	for i, column := range columns {
+		quoted[i] = `"` + column + `"`
+		placeholders[i] = "?"
+		args[i] = values[column]
+	}
+	statement := `INSERT INTO "` + table + `" (` + strings.Join(quoted, ",") + `) VALUES (` + strings.Join(placeholders, ",") + `)`
+	return db.WithContext(ctx).Exec(statement, args...).Error
 }
 
 // historyRows flattens a message or reference payload into child rows. Its

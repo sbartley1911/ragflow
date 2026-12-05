@@ -61,12 +61,12 @@ func (dao *ChatDAO) ListByTenantIDs(ctx context.Context, db *gorm.DB, tenantIDs 
 
 	// Build query with join to user table for nickname and avatar
 	query := db.WithContext(ctx).Model(&entity.Chat{}).
-		Select(`
+		Select(userTableSQL(db, `
 			dialog.*,
 			user.nickname,
 			user.avatar as tenant_avatar
-		`).
-		Joins("LEFT JOIN user ON dialog.tenant_id = user.id")
+		`)).
+		Joins(userTableSQL(db, "LEFT JOIN user ON dialog.tenant_id = user.id"))
 
 	if len(tenantIDs) > 0 {
 		query = query.Where("(dialog.tenant_id IN ? OR dialog.tenant_id = ?) AND dialog.status = ?", tenantIDs, userID, "1")
@@ -121,12 +121,12 @@ func (dao *ChatDAO) ListByOwnerIDs(ctx context.Context, db *gorm.DB, ownerIDs []
 
 	// Build query with join to user table for nickname and avatar
 	query := db.WithContext(ctx).Model(&entity.Chat{}).
-		Select(`
+		Select(userTableSQL(db, `
 			dialog.*,
 			user.nickname,
 			user.avatar as tenant_avatar
-		`).
-		Joins("LEFT JOIN user ON dialog.tenant_id = user.id").
+		`)).
+		Joins(userTableSQL(db, "LEFT JOIN user ON dialog.tenant_id = user.id")).
 		Where("(dialog.tenant_id IN ? OR dialog.tenant_id = ?) AND dialog.status = ?", ownerIDs, userID, "1")
 
 	// Apply keyword filter

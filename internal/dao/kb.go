@@ -233,15 +233,15 @@ func (dao *KnowledgebaseDAO) GetByTenantIDs(ctx context.Context, db *gorm.DB, te
 	var total int64
 
 	query := db.WithContext(ctx).Model(&entity.Knowledgebase{}).
-		Select(`knowledgebase.id, knowledgebase.avatar, knowledgebase.name,
+		Select(userTableSQL(db, `knowledgebase.id, knowledgebase.avatar, knowledgebase.name,
 			knowledgebase.language, knowledgebase.description, knowledgebase.tenant_id,
 			knowledgebase.permission, knowledgebase.doc_num, knowledgebase.token_num,
 			knowledgebase.chunk_num, knowledgebase.similarity_threshold,
 			knowledgebase.vector_similarity_weight, knowledgebase.parser_id, knowledgebase.parser_config,
 			knowledgebase.pagerank, knowledgebase.embd_id,
 			knowledgebase.tenant_embd_id,
-			user.nickname, user.avatar as tenant_avatar, knowledgebase.update_time`).
-		Joins("LEFT JOIN user ON knowledgebase.tenant_id = user.id").
+			user.nickname, user.avatar as tenant_avatar, knowledgebase.update_time`)).
+		Joins(userTableSQL(db, "LEFT JOIN user ON knowledgebase.tenant_id = user.id")).
 		Where("((knowledgebase.tenant_id IN ? AND knowledgebase.permission = ?) OR knowledgebase.tenant_id = ?) AND knowledgebase.status = ?",
 			tenantIDs, string(entity.TenantPermissionTeam), userID, string(entity.StatusValid))
 
@@ -254,7 +254,11 @@ func (dao *KnowledgebaseDAO) GetByTenantIDs(ctx context.Context, db *gorm.DB, te
 	}
 
 	if name != "" {
-		query = query.Where("knowledgebase.name = ?", name)
+		condition := "knowledgebase.name = ?"
+		if db.Dialector.Name() == "postgres" {
+			condition = "LOWER(knowledgebase.name) = LOWER(?)"
+		}
+		query = query.Where(condition, name)
 	}
 
 	if keywords != "" {
@@ -295,11 +299,11 @@ func (dao *KnowledgebaseDAO) GetOwnerFilter(ctx context.Context, db *gorm.DB, te
 	owners := make([]*entity.DatasetOwnerFilter, 0)
 
 	err := db.WithContext(ctx).Model(&entity.Knowledgebase{}).
-		Select("knowledgebase.tenant_id as id, user.nickname as label, COUNT(knowledgebase.id) as count").
-		Joins("LEFT JOIN user ON knowledgebase.tenant_id = user.id").
+		Select(userTableSQL(db, "knowledgebase.tenant_id as id, user.nickname as label, COUNT(knowledgebase.id) as count")).
+		Joins(userTableSQL(db, "LEFT JOIN user ON knowledgebase.tenant_id = user.id")).
 		Where("((knowledgebase.tenant_id IN ? AND knowledgebase.permission = ?) OR knowledgebase.tenant_id = ?) AND knowledgebase.status = ?",
 			tenantIDs, string(entity.TenantPermissionTeam), userID, string(entity.StatusValid)).
-		Group("knowledgebase.tenant_id, user.nickname").
+		Group(userTableSQL(db, "knowledgebase.tenant_id, user.nickname")).
 		Scan(&owners).Error
 
 	return owners, err
@@ -527,9 +531,13 @@ func (dao *KnowledgebaseDAO) GetKBByIDAndUserID(ctx context.Context, db *gorm.DB
 // This matches the Python get_kb_by_name method
 func (dao *KnowledgebaseDAO) GetKBByNameAndUserID(ctx context.Context, db *gorm.DB, kbName, userID string) ([]*entity.Knowledgebase, error) {
 	var kbs []*entity.Knowledgebase
+	condition := "knowledgebase.name = ? AND user_tenant.user_id = ?"
+	if db.Dialector.Name() == "postgres" {
+		condition = "LOWER(knowledgebase.name) = LOWER(?) AND user_tenant.user_id = ?"
+	}
 	err := db.WithContext(ctx).Model(&entity.Knowledgebase{}).
 		Joins("JOIN user_tenant ON user_tenant.tenant_id = knowledgebase.tenant_id").
-		Where("knowledgebase.name = ? AND user_tenant.user_id = ?", kbName, userID).
+		Where(condition, kbName, userID).
 		Limit(1).
 		Find(&kbs).Error
 	return kbs, err
@@ -549,7 +557,11 @@ func (dao *KnowledgebaseDAO) GetList(ctx context.Context, db *gorm.DB, tenantIDs
 		query = query.Where("id = ?", id)
 	}
 	if name != "" {
-		query = query.Where("name = ?", name)
+		condition := "name = ?"
+		if db.Dialector.Name() == "postgres" {
+			condition = "LOWER(name) = LOWER(?)"
+		}
+		query = query.Where(condition, name)
 	}
 
 	// Route the requested terms through knowledgebaseOrderClause so a user-supplied query

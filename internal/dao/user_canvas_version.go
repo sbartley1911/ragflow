@@ -52,6 +52,13 @@ func NewUserCanvasVersionDAO() *UserCanvasVersionDAO {
 	return &UserCanvasVersionDAO{}
 }
 
+func releaseColumn(db *gorm.DB) string {
+	if db.Dialector.Name() == "postgres" {
+		return `"release"`
+	}
+	return "`release`"
+}
+
 // GetByID fetches a single version by primary key. Returns
 // ErrUserCanvasVersionNotFound when the row is absent so callers can map
 // to a 404 instead of inspecting gorm.ErrRecordNotFound directly.
@@ -98,7 +105,7 @@ func (dao *UserCanvasVersionDAO) GetLatest(ctx context.Context, db *gorm.DB, can
 // Mirrors the released-version lookup in Python's get_agent handler.
 func (dao *UserCanvasVersionDAO) GetLatestReleased(ctx context.Context, db *gorm.DB, canvasID string) (*entity.UserCanvasVersion, error) {
 	var v entity.UserCanvasVersion
-	err := db.WithContext(ctx).Where("user_canvas_id = ? AND `release` = ?", canvasID, true).
+	err := db.WithContext(ctx).Where("user_canvas_id = ? AND "+releaseColumn(db)+" = ?", canvasID, true).
 		Order("update_time DESC").
 		First(&v).Error
 	if err != nil {
@@ -125,7 +132,7 @@ func (dao *UserCanvasVersionDAO) GetLatestReleaseTimes(ctx context.Context, db *
 	var rows []row
 	err := db.WithContext(ctx).Model(&entity.UserCanvasVersion{}).
 		Select("user_canvas_id, MAX(create_time) AS release_time").
-		Where("user_canvas_id IN ? AND `release` = ?", canvasIDs, true).
+		Where("user_canvas_id IN ? AND "+releaseColumn(db)+" = ?", canvasIDs, true).
 		Group("user_canvas_id").
 		Scan(&rows).Error
 	if err != nil {
