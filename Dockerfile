@@ -1,7 +1,12 @@
 # base stage
-FROM ubuntu:24.04 AS base
+FROM ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS base
 USER root
 SHELL ["/bin/bash", "-c"]
+
+# The minimal Ubuntu base has no CA bundle; use the pinned kaniko bundle
+# before switching its package sources to HTTPS.
+COPY --from=ghcr.io/osscontainertools/kaniko@sha256:2fa20b0a4b40c7db72b479d57e55c2cf79f2178533b2d3bcbd129d6bd3c087ed /kaniko/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources
 
 ARG NEED_MIRROR=0
 
@@ -12,74 +17,34 @@ ARG GITEE_TOKEN
 
 WORKDIR /ragflow
 
-# copy models downloaded via download_deps.py
-# layout.laws/manual/paper.onnx are byte-identical to layout.onnx, so we
-# exclude them from the tar extract and symlink them to layout.onnx instead,
-# saving ~219MB in the image.
+# DeepDoc assets from the pinned dependency image. Copy only files used at runtime.
 RUN mkdir -p /ragflow/internal/rag/res/deepdoc /root/.ragflow
-RUN --mount=type=bind,from=infiniflow/ragflow_deps:latest,source=/huggingface.co,target=/huggingface.co \
-    tar --exclude='.*' \
-        --exclude='layout.laws.onnx' \
-        --exclude='layout.manual.onnx' \
-        --exclude='layout.paper.onnx' \
-        --exclude='layout.onnx' \
-        --exclude='det.onnx' \
-        --exclude='rec.onnx' \
-        --exclude='tsr.onnx' \
-        --exclude='layout.laws.ort' \
-        --exclude='layout.manual.ort' \
-        --exclude='layout.paper.ort' \
-        -cf - \
-        /huggingface.co/InfiniFlow/deepdoc \
-        | tar -xf - --strip-components=3 -C /ragflow/internal/rag/res/deepdoc && \
-    #ln -s layout.onnx /ragflow/internal/rag/res/deepdoc/layout.laws.onnx && \
-    #ln -s layout.onnx /ragflow/internal/rag/res/deepdoc/layout.manual.onnx && \
-    #ln -s layout.onnx /ragflow/internal/rag/res/deepdoc/layout.paper.onnx
+COPY --from=infiniflow/ragflow_deps@sha256:89a97c2786eea30a8ee72ac6a21ba33118e76d8e35c6dcf85e09761a0b743ca5 /huggingface.co/InfiniFlow/deepdoc/det.ort /ragflow/internal/rag/res/deepdoc/det.ort
+COPY --from=infiniflow/ragflow_deps@sha256:89a97c2786eea30a8ee72ac6a21ba33118e76d8e35c6dcf85e09761a0b743ca5 /huggingface.co/InfiniFlow/deepdoc/layout.ort /ragflow/internal/rag/res/deepdoc/layout.ort
+COPY --from=infiniflow/ragflow_deps@sha256:89a97c2786eea30a8ee72ac6a21ba33118e76d8e35c6dcf85e09761a0b743ca5 /huggingface.co/InfiniFlow/deepdoc/ocr.res /ragflow/internal/rag/res/deepdoc/ocr.res
+COPY --from=infiniflow/ragflow_deps@sha256:89a97c2786eea30a8ee72ac6a21ba33118e76d8e35c6dcf85e09761a0b743ca5 /huggingface.co/InfiniFlow/deepdoc/rec.ort /ragflow/internal/rag/res/deepdoc/rec.ort
+COPY --from=infiniflow/ragflow_deps@sha256:89a97c2786eea30a8ee72ac6a21ba33118e76d8e35c6dcf85e09761a0b743ca5 /huggingface.co/InfiniFlow/deepdoc/tsr.ort /ragflow/internal/rag/res/deepdoc/tsr.ort
+ADD https://huggingface.co/InfiniFlow/deepdoc/resolve/9c7aa2c730d7a242d7f04cf6109a6a239aefc717/layout.onnx /ragflow/internal/rag/res/deepdoc/layout.onnx
+RUN echo 'de401c03ee30b1c120416dc06f0705237f0c36d3cdb692c9bfefe8a8f98a4b70  /ragflow/internal/rag/res/deepdoc/layout.onnx' | sha256sum -c - && \
     ln -s layout.ort /ragflow/internal/rag/res/deepdoc/layout.laws.ort && \
     ln -s layout.ort /ragflow/internal/rag/res/deepdoc/layout.manual.ort && \
     ln -s layout.ort /ragflow/internal/rag/res/deepdoc/layout.paper.ort
 
-# Copy the cl100k_base BPE table used by the Go tokenizer (tiktoken-go
-# cl100k_base). The deps image ships it at its root; the Go image previously
-# mounted only /huggingface.co and omitted this file, so NumTokensFromString
-# silently returned 0. localBpeLoader resolves it from <workdir>/ragflow_deps/,
-# so dropping it here makes the table load offline at startup (see
-# InitCL100KEncoder fail-fast guard).
-RUN --mount=type=bind,from=infiniflow/ragflow_deps:latest,source=/cl100k_base.tiktoken,target=/tmp/cl100k_base.tiktoken \
-    mkdir -p /ragflow/ragflow_deps && \
-    cp /tmp/cl100k_base.tiktoken /ragflow/ragflow_deps/cl100k_base.tiktoken
-
-# Embedding tokenizer assets for the Go counters (internal/tokenizer). Same story as
-# the cl100k table above: the deps image carries them and the Go image has to put them
-# where the loaders search (<workdir>/ragflow_deps/huggingface.co/<repo>/<file>). A
-# missing asset FAILS THE BUILD here rather than shipping an image where every tagged
-# model silently counts with the calibrated cl100k estimate. The tokenizer.json files
-# that exist only as cross-check oracles are deliberately not shipped.
-RUN --mount=type=bind,from=infiniflow/ragflow_deps:latest,source=/huggingface.co,target=/huggingface.co \
-    for asset in \
-        BAAI/bge-m3/sentencepiece.bpe.model \
-        BAAI/bge-large-en-v1.5/vocab.txt \
-        Qwen/Qwen3-Embedding-0.6B/tokenizer.json \
-        intfloat/e5-mistral-7b-instruct/tokenizer.json ; do \
-        if [ -f "/huggingface.co/$asset" ]; then \
-            mkdir -p "/ragflow/ragflow_deps/huggingface.co/$(dirname "$asset")" && \
-            cp "/huggingface.co/$asset" "/ragflow/ragflow_deps/huggingface.co/$asset" ; \
-        else \
-            echo "ERROR: tokenizer asset $asset is missing from the infiniflow/ragflow_deps image; this image would count with the calibrated estimate instead of the model's own tokenizer" >&2 ; \
-            exit 1 ; \
-        fi ; \
-    done
+# Go tokenizer assets from the pinned dependency image.
+RUN mkdir -p /ragflow/ragflow_deps
+COPY --from=infiniflow/ragflow_deps@sha256:89a97c2786eea30a8ee72ac6a21ba33118e76d8e35c6dcf85e09761a0b743ca5 /cl100k_base.tiktoken /ragflow/ragflow_deps/cl100k_base.tiktoken
+COPY --from=infiniflow/ragflow_deps@sha256:89a97c2786eea30a8ee72ac6a21ba33118e76d8e35c6dcf85e09761a0b743ca5 /huggingface.co/BAAI/bge-m3/sentencepiece.bpe.model /ragflow/ragflow_deps/huggingface.co/BAAI/bge-m3/sentencepiece.bpe.model
+COPY --from=infiniflow/ragflow_deps@sha256:89a97c2786eea30a8ee72ac6a21ba33118e76d8e35c6dcf85e09761a0b743ca5 /huggingface.co/BAAI/bge-large-en-v1.5/vocab.txt /ragflow/ragflow_deps/huggingface.co/BAAI/bge-large-en-v1.5/vocab.txt
+COPY --from=infiniflow/ragflow_deps@sha256:89a97c2786eea30a8ee72ac6a21ba33118e76d8e35c6dcf85e09761a0b743ca5 /huggingface.co/Qwen/Qwen3-Embedding-0.6B/tokenizer.json /ragflow/ragflow_deps/huggingface.co/Qwen/Qwen3-Embedding-0.6B/tokenizer.json
+COPY --from=infiniflow/ragflow_deps@sha256:89a97c2786eea30a8ee72ac6a21ba33118e76d8e35c6dcf85e09761a0b743ca5 /huggingface.co/intfloat/e5-mistral-7b-instruct/tokenizer.json /ragflow/ragflow_deps/huggingface.co/intfloat/e5-mistral-7b-instruct/tokenizer.json
 
 ENV DEBIAN_FRONTEND=noninteractive
 
 # Setup apt
 RUN --mount=type=cache,id=ragflow_apt,target=/var/cache/apt,sharing=locked \
     if [ "$NEED_MIRROR" == "1" ]; then \
-        # CI runners may inject a proxy whose TLS certificate is not trusted inside
-        # the fresh Ubuntu base image yet. Keep the Ubuntu mirror on HTTP here so
-        # the mirror switch remains usable before the full CA store is available.
-        sed -i 's|http://archive.ubuntu.com/ubuntu|http://mirrors.aliyun.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources; \
-        sed -i 's|http://security.ubuntu.com/ubuntu|http://mirrors.aliyun.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources; \
+        sed -i 's|https://archive.ubuntu.com/ubuntu|https://mirrors.aliyun.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources; \
+        sed -i 's|https://security.ubuntu.com/ubuntu|https://mirrors.aliyun.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources; \
     fi; \
     rm -f /etc/apt/apt.conf.d/docker-clean && \
     echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache && \
@@ -89,7 +54,8 @@ RUN --mount=type=cache,id=ragflow_apt,target=/var/cache/apt,sharing=locked \
     mkdir -p /usr/local/share/fonts/truetype/noto && \
     curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
         -o /usr/local/share/fonts/truetype/noto/NotoSansCJKsc-VF.ttf \
-        https://github.com/notofonts/noto-cjk/raw/main/Sans/Variable/TTF/NotoSansCJKsc-VF.ttf && \
+        https://raw.githubusercontent.com/notofonts/noto-cjk/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/Variable/TTF/NotoSansCJKsc-VF.ttf && \
+    echo '990c807e79c25662a5a9ecf7f971baeb2bf2eab9a559e5ecf15cdfdb8561d21f  /usr/local/share/fonts/truetype/noto/NotoSansCJKsc-VF.ttf' | sha256sum -c - && \
     fc-cache -f && \
     rm -rf /var/lib/apt/lists/*
 
@@ -98,6 +64,7 @@ RUN --mount=type=cache,id=ragflow_apt,target=/var/cache/apt,sharing=locked \
 #   rag     - base analyzer dictionaries (mandatory)
 #   opencc  - Traditional/Simplified Chinese conversion
 #   wordnet - WordNet resources
+ARG RESOURCE_COMMIT=0937399b60f1949267388548e33ea0d5c0cc25f7
 RUN --mount=type=cache,id=ragflow_apt,target=/var/cache/apt,sharing=locked \
     apt-get update && \
     apt-get install -y --no-install-recommends git && \
@@ -111,6 +78,8 @@ RUN --mount=type=cache,id=ragflow_apt,target=/var/cache/apt,sharing=locked \
     else \
         git clone --depth 1 --single-branch https://github.com/infiniflow/resource.git /tmp/resource; \
     fi && \
+    git -C /tmp/resource fetch --depth 1 origin "${RESOURCE_COMMIT}" && \
+    git -C /tmp/resource checkout --detach "${RESOURCE_COMMIT}" && \
     for d in rag opencc wordnet; do \
         cp -r "/tmp/resource/$d" /usr/share/infinity/resource/; \
     done && \
@@ -136,7 +105,7 @@ RUN --mount=type=cache,id=ragflow_apt,target=/var/cache/apt,sharing=locked \
 
 # ── web-builder stage ──
 
-FROM infiniflow/github_action_runner:latest AS web-builder
+FROM infiniflow/github_action_runner@sha256:1ac3980a915be9dc9cb51e97dac1864e2d1690dc426b1149d94e2b5edf5157e7 AS web-builder
 USER root
 
 WORKDIR /ragflow
@@ -158,13 +127,14 @@ RUN --mount=type=cache,id=ragflow_npm,target=/root/.npm,sharing=locked \
 # preinstalled in the github_action_runner base image (the former apt-get install
 # git step was removed), and the host .git tree bound in at build time.
 RUN --mount=type=bind,source=.git,target=/ragflow/.git \
+    git config --global --add safe.directory /ragflow && \
     version_info=$(git describe --tags --match=v* --first-parent --always) && \
     echo "$version_info" > /ragflow/VERSION
 
 
 
 # ── go-builder stage ──
-FROM infiniflow/github_action_runner:latest AS go-builder
+FROM infiniflow/github_action_runner@sha256:1ac3980a915be9dc9cb51e97dac1864e2d1690dc426b1149d94e2b5edf5157e7 AS go-builder
 USER root
 SHELL ["/bin/bash", "-c"]
 WORKDIR /ragflow
@@ -188,7 +158,7 @@ COPY go.mod go.sum ./
 RUN --mount=type=cache,id=ragflow_gomod,target=/root/.cache/gomod,sharing=locked \
     --mount=type=cache,id=ragflow_gobuild,target=/root/.cache/gobuild \
     GOMODCACHE=/root/.cache/gomod GOCACHE=/root/.cache/gobuild \
-    GOPROXY=${GOPROXY:-https://goproxy.cn,https://proxy.golang.org,direct} \
+    GOPROXY=${GOPROXY:-https://proxy.golang.org,direct} \
     go mod download
 
 COPY internal internal
@@ -200,29 +170,30 @@ COPY build.sh ./
 COPY ragflow_deps/download_deps.py ./ragflow_deps/
 COPY Dockerfile ./
 
-# ONNX Runtime static archives: build.sh's _seed_from_system looks for the ORT
-# static libs under ONNXRUNTIME_STATIC_PREFIX (default ~/ragflow-native-libs/onnxruntime).
-# The github_action_runner base image pre-bakes them at /opt/ragflow-native-libs,
-# so we copy them into the expected user-cache path before building. These .a files
-# are consumed at link time only; they do NOT enter the final image (only the
-# compiled /ragflow/bin is COPY --from=go-builder). Without this, ORT linking is
-# silently skipped and the binary fails at startup with
-# "no in-process DeepDoc backend serving" (dlopen(NULL)/dlsym can't find OrtGetApiBase).
-# ${HOME} (not hard-coded /root) keeps the path consistent with build.sh regardless of HOME.
+# The pinned runner omits these native archives. Fetch fixed upstream releases
+# and verify the recorded bytes before extracting them for build.sh.
+ADD https://github.com/yfedoseev/office_oxide/releases/download/v0.1.12/native-linux-x86_64.tar.gz /tmp/office_oxide.tar.gz
+ADD https://github.com/yfedoseev/pdf_oxide/releases/download/v0.3.73/pdf_oxide-go-ffi-linux-amd64.tar.gz /tmp/pdf_oxide.tar.gz
+ADD https://github.com/kognitos/pdfium-static/releases/download/chromium%2F7809/pdfium-linux-x64-static.tgz /tmp/pdfium-static.tgz
+RUN echo '492c48d8fc11f37588d5014e352f920c3f25743300a447d8b113c0bfa52ca087  /tmp/office_oxide.tar.gz' | sha256sum -c - && \
+    echo '5114f6cea60caec0f3d7c0f408a805f55a3c6c05cedcc70cebd8ae4d0621ae2d  /tmp/pdf_oxide.tar.gz' | sha256sum -c - && \
+    echo '13908bb2d40a6e017c4c5a6a7baecc6efd7b1c30392c8a79e80072d2b48b18eb  /tmp/pdfium-static.tgz' | sha256sum -c - && \
+    mkdir -p "${HOME}/ragflow-native-libs/office_oxide" "${HOME}/ragflow-native-libs/pdf_oxide" "${HOME}/ragflow-native-libs/pdfium-static" && \
+    tar -xzf /tmp/office_oxide.tar.gz -C "${HOME}/ragflow-native-libs/office_oxide" && \
+    tar -xzf /tmp/pdf_oxide.tar.gz -C "${HOME}/ragflow-native-libs/pdf_oxide" && \
+    tar -xzf /tmp/pdfium-static.tgz -C "${HOME}/ragflow-native-libs/pdfium-static" && \
+    rm /tmp/office_oxide.tar.gz /tmp/pdf_oxide.tar.gz /tmp/pdfium-static.tgz
+
+# The runner carries ONNX Runtime 1.23.2; Go DeepDoc requires 1.29.0.
+# Verify the published archive and place only its static build inputs in the
+# Go stage. They do not enter the final image except through the linked binary.
 ARG ORT_VERSION=1.29.0
-RUN set -eux; \
-    mkdir -p "${HOME}/ragflow-native-libs/onnxruntime/static_lib"; \
-    _src="/opt/ragflow-native-libs/onnxruntime/static_lib"; \
-    _v="$(ls -d "${_src}"/onnxruntime-linux-x64-static_lib-"${ORT_VERSION}"-* 2>/dev/null | head -1)"; \
-    if [ -z "${_v}" ]; then \
-      _v="$(ls -d "${_src}"/onnxruntime-linux-x64-static_lib-* 2>/dev/null | head -1)"; \
-    fi; \
-    if [ -n "${_v}" ]; then \
-      cp -r "${_v}" "${HOME}/ragflow-native-libs/onnxruntime/static_lib/"; \
-    else \
-      echo "Warning: no pre-baked onnxruntime static_lib in runner image; build.sh will attempt download" >&2; \
-    fi; \
-    find "${HOME}/ragflow-native-libs/onnxruntime/static_lib" -name '*.a' | head -5
+ADD https://github.com/infiniflow/ragflow-build/releases/download/onnxruntime-v1.29.0/onnxruntime-v1.29.0-linux-x86_64.zip /ragflow/ragflow_deps/onnxruntime-v1.29.0-linux-x86_64.zip
+RUN echo '439308c93822d26cf04341cab3e77c595bbe88a12b54043210d14a0ca5574bd1  /ragflow/ragflow_deps/onnxruntime-v1.29.0-linux-x86_64.zip' | sha256sum -c - && \
+    mkdir -p "${HOME}/ragflow-native-libs/onnxruntime/static_lib" && \
+    unzip -q /ragflow/ragflow_deps/onnxruntime-v1.29.0-linux-x86_64.zip -d "${HOME}/ragflow-native-libs/onnxruntime/static_lib" && \
+    mv "${HOME}/ragflow-native-libs/onnxruntime/static_lib/onnxruntime-v1.29.0-linux-x86_64" \
+       "${HOME}/ragflow-native-libs/onnxruntime/static_lib/onnxruntime-linux-x64-static_lib-1.29.0-glibc2_28"
 
 RUN git config --global safe.directory "*" && \
     cd /ragflow && ./build.sh --cpp
@@ -232,6 +203,14 @@ RUN --mount=type=cache,id=ragflow_gomod,target=/root/.cache/gomod,sharing=locked
     GOMODCACHE=/root/.cache/gomod GOCACHE=/root/.cache/gobuild \
     git config --global safe.directory "*" && \
     ./build.sh --go
+
+
+# Keep upstream sample passwords out of the production image layers.
+FROM ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS runtime-conf
+COPY conf /conf
+COPY docker/service_conf.yaml.template /conf/service_conf.yaml.template
+RUN rm /conf/service_conf.yaml && \
+    sed -i -E '/^[[:space:]]*password:/ s/:-[^}]*//g' /conf/service_conf.yaml.template
 
 
 ##### production stage
@@ -245,7 +224,6 @@ COPY --from=go-builder --chmod=755 /ragflow/bin/ragflow_server /ragflow/bin/ragf
 
 ENV PYTHONPATH=/ragflow/
 
-COPY docker/service_conf.yaml.template ./conf/service_conf.yaml.template
 COPY --chmod=755 docker/entrypoint*.sh ./
 
 # Copy nginx configuration for frontend serving
@@ -257,7 +235,7 @@ COPY docker/nginx/ragflow.conf /etc/nginx/conf.d/
 RUN rm -f /etc/nginx/sites-enabled/default
 
 
-COPY conf conf
+COPY --from=runtime-conf /conf /ragflow/conf
 COPY internal/agent/templates agent/templates
 COPY rag/prompts rag/prompts
 
@@ -273,6 +251,7 @@ COPY --from=web-builder /ragflow/web/dist /ragflow/web/dist
 COPY --from=web-builder /ragflow/VERSION /ragflow/VERSION
 
 # Set environment variables
-ENV HF_ENDPOINT=https://hf-mirror.com
+ENV HF_ENDPOINT=https://huggingface.co
+ENV TZ=America/Chicago
 
 ENTRYPOINT ["./entrypoint.sh"]
