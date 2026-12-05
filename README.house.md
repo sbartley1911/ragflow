@@ -161,6 +161,12 @@ The minimal Ubuntu base receives the CA bundle from
 before its apt sources switch to HTTPS.
 The Go build defaults to `proxy.golang.org`; the former first mirror
 `goproxy.cn` returned a proxy 502 in this sandbox.
+The Go stage installs Go 1.27.4 from the upstream Linux amd64 archive and
+checks SHA-256 `7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840`
+before building `ragflow_server`. RSI-237 raises `excelize/v2` to 2.11.1,
+`x/net` to 0.62.0, `x/mod` to 0.41.0, `x/crypto` to 0.58.0,
+`grpc` to 1.83.2, `thrift` to 0.24.0, `go-jose/v4` to 4.1.6,
+`gomarkdown` to the 2026-12-03 commit, and `klauspost/compress` to 1.18.7.
 The Go stage fetches `office_oxide` v0.1.12, `pdf_oxide` v0.3.73,
 PDFium chromium/7809, and the `infiniflow/ragflow-build` ONNX Runtime 1.29.0
 static release archives. It verifies
