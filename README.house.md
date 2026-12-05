@@ -141,3 +141,66 @@ baseline.
 [Indexing]: https://github.com/timescale/pg_textsearch/tree/v1.6.0#indexing
 [Explicit Queries]: https://github.com/timescale/pg_textsearch/tree/v1.6.0#explicit-queries
 [Limitations]: https://github.com/timescale/pg_textsearch/tree/v1.6.0#limitations
+
+## RAGFlow house image
+
+The root `Dockerfile` builds the patched `house` tree. Its base inputs are
+`ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391`,
+`infiniflow/ragflow_deps@sha256:89a97c2786eea30a8ee72ac6a21ba33118e76d8e35c6dcf85e09761a0b743ca5`,
+and `infiniflow/github_action_runner@sha256:1ac3980a915be9dc9cb51e97dac1864e2d1690dc426b1149d94e2b5edf5157e7`.
+The final stage copies only the listed model and tokenizer files from the
+dependency image. The font is pinned to `noto-cjk` commit
+`f8d157532fbfaeda587e826d4cd5b21a49186f7c` and SHA-256
+`990c807e79c25662a5a9ecf7f971baeb2bf2eab9a559e5ecf15cdfdb8561d21f`;
+the tokenizer resource tree is checked out at commit
+`0937399b60f1949267388548e33ea0d5c0cc25f7`.
+The minimal Ubuntu base receives the CA bundle from
+`ghcr.io/osscontainertools/kaniko@sha256:2fa20b0a4b40c7db72b479d57e55c2cf79f2178533b2d3bcbd129d6bd3c087ed`
+(bundle SHA-256
+`714d457d580922dbf1d0be8bd35ba236a842b50b0072ae791582a19adef772a5`)
+before its apt sources switch to HTTPS.
+The Go build defaults to `proxy.golang.org`; the former first mirror
+`goproxy.cn` returned a proxy 502 in this sandbox.
+The Go stage fetches `office_oxide` v0.1.12, `pdf_oxide` v0.3.73,
+PDFium chromium/7809, and the `infiniflow/ragflow-build` ONNX Runtime 1.29.0
+static release archives. It verifies
+their SHA-256 values before extraction. The archives are build inputs only:
+
+| Archive | SHA-256 |
+| --- | --- |
+| `office_oxide` `native-linux-x86_64.tar.gz` | `492c48d8fc11f37588d5014e352f920c3f25743300a447d8b113c0bfa52ca087` |
+| `pdf_oxide` `pdf_oxide-go-ffi-linux-amd64.tar.gz` | `5114f6cea60caec0f3d7c0f408a805f55a3c6c05cedcc70cebd8ae4d0621ae2d` |
+| PDFium `pdfium-linux-x64-static.tgz` | `13908bb2d40a6e017c4c5a6a7baecc6efd7b1c30392c8a79e80072d2b48b18eb` |
+| ONNX Runtime `onnxruntime-v1.29.0-linux-x86_64.zip` | `439308c93822d26cf04341cab3e77c595bbe88a12b54043210d14a0ca5574bd1` |
+
+`HF_ENDPOINT` is set to `https://huggingface.co`, and `TZ` defaults to
+`America/Chicago`. A separate build stage removes the upstream static
+service config and password fallbacks from the copied template before either
+enters the final image. Database, object storage, and provider credentials
+remain runtime inputs.
+
+DeepDoc files come from `InfiniFlow/deepdoc` revision
+`9c7aa2c730d7a242d7f04cf6109a6a239aefc717`. Each file's source URL is
+`https://huggingface.co/InfiniFlow/deepdoc/resolve/9c7aa2c730d7a242d7f04cf6109a6a239aefc717/<file>`.
+Five files are copied from
+the pinned dependency image; `layout.onnx` is fetched from that exact
+Hugging Face revision by the Dockerfile's `ADD` and checked with
+`sha256sum -c` in the same stage. No other model replaces the shipped
+layout model.
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `det.ort` | 4,885,936 | `fd62614cbae0b073aa203b2393081e641826ecfc85414669458506d91e23c095` |
+| `layout.ort` | 75,986,208 | `55e3e5743ba2f2a03879578ac818089afa32bdedda51159d340bc2eec968b030` |
+| `ocr.res` | 26,249 | `28b2362ad4ab2dc38769aa72feb535e3a9ddb3fd2a7585a05920e6393b1dc7f7` |
+| `rec.ort` | 10,959,944 | `a6eb83a8943d2dca6de8e1393420904bddd4dded455d72ca177ade63b56533d0` |
+| `tsr.ort` | 12,343,760 | `24930ee6d025dc8e5c17587713d74a7d665d3ca8a464df015afb6e939af0d2f7` |
+| `layout.onnx` | 75,726,930 | `de401c03ee30b1c120416dc06f0705237f0c36d3cdb692c9bfefe8a8f98a4b70` |
+
+The production Job is in the Kubernetes repository at
+`talos/registry/65-kaniko-ragflow-job.yaml`. It clones an exact public fork
+commit into an `emptyDir`, checks the commit and Dockerfile checksum, and
+preserves `.git` for the web build's version stamp. The Job is committed for
+review and is not run here. The Dockerfile marks `/ragflow` as a Git safe
+directory before `git describe` reads the mounted checkout. Registry namespace
+build-pod access to `github.com` and `huggingface.co` is checked in RSI-232.
