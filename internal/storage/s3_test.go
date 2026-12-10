@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -109,8 +111,8 @@ func TestS3StorageRemoveBucketDeletesEmptyPhysicalBucket(t *testing.T) {
 		switch {
 		case req.Method == http.MethodHead:
 			return s3Response(http.StatusOK, ""), nil
-		case req.URL.Query().Has("versions"):
-			return s3Response(http.StatusOK, `<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>`), nil
+		case req.Method == http.MethodGet && req.URL.Query().Get("list-type") == "2" && !req.URL.Query().Has("versions"):
+			return s3Response(http.StatusOK, `<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`), nil
 		case req.Method == http.MethodDelete:
 			if req.URL.Path != "/kb01" {
 				t.Fatalf("DeleteBucket path = %q, want /kb01", req.URL.Path)
@@ -195,47 +197,104 @@ func TestS3StorageRemoveEmptyBucketDeletesEmptyPhysicalBucket(t *testing.T) {
 	}
 }
 
-func TestS3StorageRemoveEmptyBucketPreservesLogicalBucketObjects(t *testing.T) {
-	storage := newS3TestStorage("us-east-1", func(req *http.Request) (*http.Response, error) {
-		switch {
-		case req.Method == http.MethodHead:
-			return s3Response(http.StatusOK, ""), nil
-		case req.URL.Query().Has("versions"):
-			if got := req.URL.Query().Get("prefix"); got != "prefix/kb01/" {
-				t.Fatalf("prefix = %q", got)
+func TestS3StorageRemoveEmptyBucketLogicalPrefix(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		keyCount  int
+		truncated bool
+		wantErr   bool
+	}{
+		{name: "empty"},
+		{name: "nonempty", keyCount: 1, wantErr: true},
+		{name: "truncated", truncated: true, wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			storage := newS3TestStorage("us-east-1", func(req *http.Request) (*http.Response, error) {
+				query := req.URL.Query()
+				if req.URL.Path != "/physical" || query.Has("versions") {
+					t.Fatalf("unexpected request: %s %s", req.Method, req.URL)
+				}
+				switch {
+				case req.Method == http.MethodHead:
+					return s3Response(http.StatusOK, ""), nil
+				case req.Method == http.MethodGet && query.Get("list-type") == "2":
+					if query.Get("prefix") != "prefix/kb01/" || query.Get("max-keys") != "1" {
+						t.Fatalf("unexpected list params: %s", req.URL)
+					}
+					body := fmt.Sprintf(`<ListBucketResult><KeyCount>%d</KeyCount><IsTruncated>%t</IsTruncated></ListBucketResult>`, test.keyCount, test.truncated)
+					return s3Response(http.StatusOK, body), nil
+				}
+				t.Fatalf("unexpected request: %s %s", req.Method, req.URL)
+				return nil, nil
+			})
+			storage.bucket = "physical"
+			storage.prefixPath = "prefix"
+			err := storage.RemoveEmptyBucket(t.Context(), "kb01")
+			if test.wantErr && (err == nil || !strings.Contains(err.Error(), "is not empty")) || !test.wantErr && err != nil {
+				t.Fatalf("RemoveEmptyBucket() = %v, want not-empty error: %t", err, test.wantErr)
 			}
-			return s3Response(http.StatusOK, `<ListVersionsResult><Version><Key>prefix/kb01/file</Key><VersionId>v1</VersionId></Version></ListVersionsResult>`), nil
-		}
-		t.Fatalf("unexpected request: %s %s", req.Method, req.URL)
-		return nil, nil
-	})
-	storage.bucket = "physical"
-	storage.prefixPath = "prefix"
-	if err := storage.RemoveEmptyBucket(t.Context(), "kb01"); err == nil {
-		t.Fatal("RemoveEmptyBucket returned nil for a nonempty logical bucket")
+		})
 	}
 }
 
 func TestS3StorageRemoveBucketSingleBucketMode(t *testing.T) {
-	var deleteBody string
+	const prefix = "prefix/kb01/"
+	pageSizes := []int{1000, 1000, 500}
+	listCalls, deleteCalls, listed, deleted := 0, 0, 0, 0
+	key := func(index int) string { return fmt.Sprintf("%sobject-%04d", prefix, index) }
 	storage := newS3TestStorage("us-east-1", func(req *http.Request) (*http.Response, error) {
+		query := req.URL.Query()
+		if req.URL.Path != "/physical" || query.Has("versions") {
+			t.Fatalf("unexpected request: %s %s", req.Method, req.URL)
+		}
 		switch {
 		case req.Method == http.MethodHead:
-			if req.URL.Path != "/physical" {
-				t.Fatalf("HeadBucket path = %q, want /physical", req.URL.Path)
-			}
 			return s3Response(http.StatusOK, ""), nil
-		case req.URL.Query().Has("versions"):
-			if req.URL.Query().Get("prefix") != "prefix/kb01/" {
-				t.Fatalf("ListObjectVersions prefix = %q, want prefix/kb01/", req.URL.Query().Get("prefix"))
+		case req.Method == http.MethodGet && query.Get("list-type") == "2":
+			if listCalls >= len(pageSizes) || query.Get("prefix") != prefix || deleteCalls != listCalls {
+				t.Fatalf("unexpected list request at page %d: %s", listCalls, req.URL)
 			}
-			return s3Response(http.StatusOK, `<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>prefix/kb01/document</Key><VersionId>v1</VersionId></Version></ListVersionsResult>`), nil
-		case req.URL.Query().Has("delete"):
-			body, _ := io.ReadAll(req.Body)
-			deleteBody = string(body)
+			var token string
+			if listCalls != 0 {
+				token = fmt.Sprintf("page-%d", listCalls)
+			}
+			if query.Get("continuation-token") != token {
+				t.Fatalf("continuation token in %s, want %q", req.URL, token)
+			}
+			pageSize := pageSizes[listCalls]
+			listCalls++
+			var body strings.Builder
+			fmt.Fprintf(&body, `<ListBucketResult><IsTruncated>%t</IsTruncated>`, listCalls < len(pageSizes))
+			if listCalls < len(pageSizes) {
+				fmt.Fprintf(&body, `<NextContinuationToken>page-%d</NextContinuationToken>`, listCalls)
+			}
+			for range pageSize {
+				fmt.Fprintf(&body, `<Contents><Key>%s</Key></Contents>`, key(listed))
+				listed++
+			}
+			body.WriteString(`</ListBucketResult>`)
+			return s3Response(http.StatusOK, body.String()), nil
+		case req.Method == http.MethodPost && query.Has("delete"):
+			var batch struct {
+				Objects []struct {
+					Key       string
+					VersionID *string `xml:"VersionId"`
+				} `xml:"Object"`
+			}
+			if err := xml.NewDecoder(req.Body).Decode(&batch); err != nil {
+				t.Fatal(err)
+			}
+			if deleteCalls >= len(pageSizes) || len(batch.Objects) != pageSizes[deleteCalls] {
+				t.Fatalf("DeleteObjects batch %d length = %d", deleteCalls, len(batch.Objects))
+			}
+			for _, object := range batch.Objects {
+				if object.Key != key(deleted) || object.VersionID != nil {
+					t.Fatalf("unexpected delete identifier: %+v", object)
+				}
+				deleted++
+			}
+			deleteCalls++
 			return s3Response(http.StatusOK, `<DeleteResult/>`), nil
-		case req.Method == http.MethodDelete:
-			t.Fatalf("RemoveBucket deleted physical bucket in single-bucket mode")
 		}
 		t.Fatalf("unexpected request: %s %s", req.Method, req.URL)
 		return nil, nil
@@ -245,93 +304,8 @@ func TestS3StorageRemoveBucketSingleBucketMode(t *testing.T) {
 	if err := storage.RemoveBucket(t.Context(), "kb01"); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(deleteBody, `<Key>prefix/kb01/document</Key><VersionId>v1</VersionId>`) {
-		t.Fatalf("DeleteObjects omitted matching version: %s", deleteBody)
-	}
-}
-
-func TestS3StorageRemoveBucketDeletesVersionsAndMarkers(t *testing.T) {
-	var deleteBody string
-	storage := newS3TestStorage("us-east-1", func(req *http.Request) (*http.Response, error) {
-		switch {
-		case req.Method == http.MethodHead:
-			return s3Response(http.StatusOK, ""), nil
-		case req.URL.Query().Has("versions"):
-			return s3Response(http.StatusOK, `<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>current</Key><VersionId>v2</VersionId></Version><Version><Key>old</Key><VersionId>v1</VersionId></Version><DeleteMarker><Key>removed</Key><VersionId>m1</VersionId></DeleteMarker></ListVersionsResult>`), nil
-		case req.URL.Query().Has("delete"):
-			body, _ := io.ReadAll(req.Body)
-			deleteBody = string(body)
-			return s3Response(http.StatusOK, `<DeleteResult/>`), nil
-		case req.Method == http.MethodDelete:
-			return s3Response(http.StatusNoContent, ""), nil
-		}
-		t.Fatalf("unexpected request: %s %s", req.Method, req.URL)
-		return nil, nil
-	})
-	if err := storage.RemoveBucket(t.Context(), "kb01"); err != nil {
-		t.Fatal(err)
-	}
-	for _, value := range []string{"<Key>current</Key><VersionId>v2</VersionId>", "<Key>old</Key><VersionId>v1</VersionId>", "<Key>removed</Key><VersionId>m1</VersionId>"} {
-		if !strings.Contains(deleteBody, value) {
-			t.Fatalf("DeleteObjects did not preserve %q: %s", value, deleteBody)
-		}
-	}
-}
-
-func TestS3StorageRemoveBucketDeletesNullVersion(t *testing.T) {
-	var deleteBody string
-	storage := newS3TestStorage("us-east-1", func(req *http.Request) (*http.Response, error) {
-		switch {
-		case req.Method == http.MethodHead:
-			return s3Response(http.StatusOK, ""), nil
-		case req.URL.Query().Has("versions"):
-			return s3Response(http.StatusOK, `<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>document</Key><VersionId>null</VersionId></Version></ListVersionsResult>`), nil
-		case req.URL.Query().Has("delete"):
-			body, _ := io.ReadAll(req.Body)
-			deleteBody = string(body)
-			return s3Response(http.StatusOK, `<DeleteResult/>`), nil
-		case req.Method == http.MethodDelete:
-			return s3Response(http.StatusNoContent, ""), nil
-		}
-		t.Fatalf("unexpected request: %s %s", req.Method, req.URL)
-		return nil, nil
-	})
-	if err := storage.RemoveBucket(t.Context(), "kb01"); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(deleteBody, `<Key>document</Key><VersionId>null</VersionId>`) {
-		t.Fatalf("DeleteObjects omitted the null version ID: %s", deleteBody)
-	}
-}
-
-func TestS3StorageRemoveBucketVersionPagination(t *testing.T) {
-	versionCalls := 0
-	storage := newS3TestStorage("us-east-1", func(req *http.Request) (*http.Response, error) {
-		switch {
-		case req.Method == http.MethodHead:
-			return s3Response(http.StatusOK, ""), nil
-		case req.URL.Query().Has("versions"):
-			versionCalls++
-			if versionCalls == 1 {
-				return s3Response(http.StatusOK, `<ListVersionsResult><IsTruncated>true</IsTruncated><NextKeyMarker>a</NextKeyMarker><NextVersionIdMarker>v1</NextVersionIdMarker><Version><Key>a</Key><VersionId>v1</VersionId></Version></ListVersionsResult>`), nil
-			}
-			if req.URL.Query().Get("key-marker") != "a" || req.URL.Query().Get("version-id-marker") != "v1" {
-				t.Fatalf("missing version continuation markers: %s", req.URL)
-			}
-			return s3Response(http.StatusOK, `<ListVersionsResult><IsTruncated>false</IsTruncated><DeleteMarker><Key>b</Key><VersionId>m1</VersionId></DeleteMarker></ListVersionsResult>`), nil
-		case req.URL.Query().Has("delete"):
-			return s3Response(http.StatusOK, `<DeleteResult/>`), nil
-		case req.Method == http.MethodDelete:
-			return s3Response(http.StatusNoContent, ""), nil
-		}
-		t.Fatalf("unexpected request: %s %s", req.Method, req.URL)
-		return nil, nil
-	})
-	if err := storage.RemoveBucket(t.Context(), "kb01"); err != nil {
-		t.Fatal(err)
-	}
-	if versionCalls != 2 {
-		t.Fatalf("ListObjectVersions calls = %d, want 2", versionCalls)
+	if listCalls != 3 || deleteCalls != 3 || deleted != 2500 {
+		t.Fatalf("list calls = %d, delete calls = %d, deleted keys = %d; want 3, 3, 2500", listCalls, deleteCalls, deleted)
 	}
 }
 
@@ -370,11 +344,11 @@ func TestS3StorageRemoveBucketFailures(t *testing.T) {
 				switch {
 				case req.Method == http.MethodHead:
 					return s3Response(http.StatusOK, ""), nil
-				case req.URL.Query().Has("versions"):
+				case req.Method == http.MethodGet && req.URL.Query().Get("list-type") == "2" && !req.URL.Query().Has("versions"):
 					if test.name == "list failure" {
 						return s3Response(test.status, test.body), nil
 					}
-					return s3Response(http.StatusOK, `<ListVersionsResult><IsTruncated>false</IsTruncated><Version><Key>a</Key><VersionId>v1</VersionId></Version></ListVersionsResult>`), nil
+					return s3Response(http.StatusOK, `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a</Key></Contents></ListBucketResult>`), nil
 				case req.URL.Query().Has("delete"):
 					return s3Response(test.status, test.body), nil
 				case req.Method == http.MethodDelete:

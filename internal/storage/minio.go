@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"iter"
 	"net/http"
 	"ragflow/internal/common"
 	"ragflow/internal/server/config"
@@ -378,11 +379,7 @@ func (m *MinioStorage) RemoveBucket(ctx context.Context, bucket string) error {
 	go func() {
 		defer close(objectsCh)
 		defer close(listErrCh)
-		for obj := range m.client.ListObjects(removeCtx, actualBucket, minio.ListObjectsOptions{
-			Prefix:       prefix,
-			Recursive:    true,
-			WithVersions: true,
-		}) {
+		for obj := range m.listObjectsForRemoval(removeCtx, actualBucket, prefix) {
 			if obj.Err != nil {
 				common.Warn("Failed to list objects", zap.Error(obj.Err))
 				listErrCh <- obj.Err
@@ -425,7 +422,7 @@ func (m *MinioStorage) RemoveBucket(ctx context.Context, bucket string) error {
 	return nil
 }
 
-// RemoveEmptyBucket removes a bucket only when it contains no object versions.
+// RemoveEmptyBucket removes a bucket only when it is empty.
 func (m *MinioStorage) RemoveEmptyBucket(ctx context.Context, bucket string) error {
 	actualBucket := bucket
 	prefix := ""
@@ -445,7 +442,7 @@ func (m *MinioStorage) RemoveEmptyBucket(ctx context.Context, bucket string) err
 	}
 	listCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	for object := range m.client.ListObjects(listCtx, actualBucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true, WithVersions: true}) {
+	for object := range m.listObjectsForRemoval(listCtx, actualBucket, prefix) {
 		if object.Err != nil {
 			return object.Err
 		}
@@ -458,6 +455,27 @@ func (m *MinioStorage) RemoveEmptyBucket(ctx context.Context, bucket string) err
 		return m.client.RemoveBucket(ctx, actualBucket)
 	}
 	return nil
+}
+
+func (m *MinioStorage) listObjectsForRemoval(ctx context.Context, bucket, prefix string) iter.Seq[minio.ObjectInfo] {
+	return func(yield func(minio.ObjectInfo) bool) {
+		options := minio.ListObjectsOptions{Prefix: prefix, Recursive: true, WithVersions: true}
+		first := true
+		for object := range m.client.ListObjectsIter(ctx, bucket, options) {
+			if first && object.Err != nil {
+				response := minio.ToErrorResponse(object.Err)
+				if response.StatusCode == http.StatusNotImplemented && response.Code == "NotImplemented" {
+					options.WithVersions = false
+					m.client.ListObjectsIter(ctx, bucket, options)(yield)
+					return
+				}
+			}
+			first = false
+			if !yield(object) {
+				return
+			}
+		}
+	}
 }
 
 // Copy copies an object from source to destination

@@ -142,6 +142,17 @@ baseline.
 [Explicit Queries]: https://github.com/timescale/pg_textsearch/tree/v1.6.0#explicit-queries
 [Limitations]: https://github.com/timescale/pg_textsearch/tree/v1.6.0#limitations
 
+## S3 storage on Garage
+
+Configure the `s3` backend with one pre-created bucket and a `prefix_path`.
+Garage v2.6.0 does not support object versioning. Dataset deletes list the
+dataset prefix with `ListObjectsV2` and delete keys in batches of up to 1,000;
+folder deletes use `ListObjectsV2` to check whether the folder prefix is empty.
+The S3 backend deletes current keys only; it does not purge version history on
+versioned S3 buckets. The separate MinIO backend retains version-aware deletion
+where supported and falls back to current keys if version listing returns
+`501 NotImplemented`.
+
 ## RAGFlow house image
 
 The root `Dockerfile` builds the patched `house` tree. Its base inputs are
