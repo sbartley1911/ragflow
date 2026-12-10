@@ -399,7 +399,7 @@ func (s *S3Storage) RemoveBucket(ctx context.Context, bucket string) error {
 	return nil
 }
 
-// RemoveEmptyBucket removes a bucket only when it contains no object versions.
+// RemoveEmptyBucket removes a bucket only when it is empty.
 func (s *S3Storage) RemoveEmptyBucket(ctx context.Context, bucket string) error {
 	actualBucket, prefix := s.resolveBucketAndPrefix(bucket)
 	exists, err := s.bucketExistsForRemoval(ctx, actualBucket)
@@ -407,13 +407,13 @@ func (s *S3Storage) RemoveEmptyBucket(ctx context.Context, bucket string) error 
 		return err
 	}
 	if s.bucket != "" {
-		versions, err := s.client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{
+		objects, err := s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
 			Bucket: aws.String(actualBucket), Prefix: aws.String(prefix), MaxKeys: aws.Int32(1),
 		})
 		if err != nil {
 			return err
 		}
-		if len(versions.Versions) > 0 || len(versions.DeleteMarkers) > 0 || (versions.IsTruncated != nil && *versions.IsTruncated) {
+		if aws.ToInt32(objects.KeyCount) != 0 || aws.ToBool(objects.IsTruncated) {
 			return fmt.Errorf("bucket %s is not empty", bucket)
 		}
 		return nil
@@ -445,21 +445,18 @@ func (s *S3Storage) bucketExistsForRemoval(ctx context.Context, bucket string) (
 }
 
 func (s *S3Storage) removeObjects(ctx context.Context, bucket, prefix string) error {
-	versions := s3.NewListObjectVersionsPaginator(s.client, &s3.ListObjectVersionsInput{
+	objects := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{
 		Bucket: aws.String(bucket),
 		Prefix: aws.String(prefix),
 	})
-	for versions.HasMorePages() {
-		page, err := versions.NextPage(ctx)
+	for objects.HasMorePages() {
+		page, err := objects.NextPage(ctx)
 		if err != nil {
-			return fmt.Errorf("list S3 object versions in %q: %w", bucket, err)
+			return fmt.Errorf("list S3 objects in %q: %w", bucket, err)
 		}
-		toDelete := make([]types.ObjectIdentifier, 0, len(page.Versions)+len(page.DeleteMarkers))
-		for _, version := range page.Versions {
-			toDelete = append(toDelete, types.ObjectIdentifier{Key: version.Key, VersionId: version.VersionId})
-		}
-		for _, marker := range page.DeleteMarkers {
-			toDelete = append(toDelete, types.ObjectIdentifier{Key: marker.Key, VersionId: marker.VersionId})
+		toDelete := make([]types.ObjectIdentifier, 0, len(page.Contents))
+		for _, object := range page.Contents {
+			toDelete = append(toDelete, types.ObjectIdentifier{Key: object.Key})
 		}
 		if err := s.deleteObjects(ctx, bucket, toDelete); err != nil {
 			return err
