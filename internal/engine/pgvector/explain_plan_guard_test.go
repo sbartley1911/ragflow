@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -15,6 +16,8 @@ type explainPlanNode struct {
 	NodeType           string            `json:"Node Type"`
 	RelationName       string            `json:"Relation Name"`
 	IndexName          string            `json:"Index Name"`
+	IndexCond          string            `json:"Index Cond"`
+	Filter             string            `json:"Filter"`
 	ParentRelationship string            `json:"Parent Relationship"`
 	SubplanName        string            `json:"Subplan Name"`
 	ActualRows         float64           `json:"Actual Rows"`
@@ -26,9 +29,17 @@ type explainPlanNode struct {
 // Pkey is indisprimary. Legs are indexes whose access method is hnsw or the
 // BM25 method used by the fixture's content_ltks index.
 type chunkIndexCatalog struct {
-	Table string            `json:"table"`
-	Pkey  string            `json:"pkey"`
-	Legs  map[string]string `json:"legs"`
+	Table      string            `json:"table"`
+	Pkey       string            `json:"pkey"`
+	PkeyColumn string            `json:"pkey_column,omitempty"`
+	Legs       map[string]string `json:"legs"`
+}
+
+func (c chunkIndexCatalog) pkeyColumn() string {
+	if c.PkeyColumn != "" {
+		return c.PkeyColumn
+	}
+	return "id"
 }
 
 func (c chunkIndexCatalog) isLeg(name string) bool {
@@ -75,39 +86,64 @@ var indexScanTypes = map[string]struct{}{
 	"Index Only Scan": {},
 }
 
-// fusionExplainViolations walks every JSON plan node. Any one of a–d fails:
+// fusionExplainViolations walks every JSON plan node. Any one of a–f fails:
 //
 //	(a) Node Type Merge Join, whatever the Join Type
 //	(b) Seq Scan / Bitmap Heap Scan / Tid Scan / Tid Range Scan on the chunk table
 //	(c) Index Scan / Index Only Scan on the chunk pkey with Actual Rows > 1
 //	(d) Index Scan / Index Only Scan on the chunk table using neither pkey nor a leg
+//	(e) pkey Index Scan / Index Only Scan whose Index Cond is not (<pk> = a.<pk>)
+//	(f) pkey Index Scan / Index Only Scan that does not sit under a SubPlan
 func fusionExplainViolations(root *explainPlanNode, cat chunkIndexCatalog) []string {
 	var errs []string
-	walkExplainJSON(root, func(n *explainPlanNode) {
+	pk := cat.pkeyColumn()
+	var walk func(n *explainPlanNode, underSubPlan bool)
+	walk = func(n *explainPlanNode, underSubPlan bool) {
+		if n == nil {
+			return
+		}
+		here := underSubPlan || n.ParentRelationship == "SubPlan"
 		if n.NodeType == "Merge Join" {
 			errs = append(errs, fmt.Sprintf("(a) Merge Join node (Parent Relationship %q Subplan Name %q)", n.ParentRelationship, n.SubplanName))
 		}
-		if n.RelationName != cat.Table {
-			return
-		}
-		if _, ok := heapScanTypes[n.NodeType]; ok {
-			errs = append(errs, fmt.Sprintf("(b) %s on %s", n.NodeType, cat.Table))
-			return
-		}
-		if _, ok := indexScanTypes[n.NodeType]; !ok {
-			return
-		}
-		if n.IndexName == cat.Pkey {
-			if n.ActualRows > 1 {
-				errs = append(errs, fmt.Sprintf("(c) pkey %s on %s using %s actual rows=%v", n.NodeType, cat.Table, n.IndexName, n.ActualRows))
+		if n.RelationName == cat.Table {
+			if _, ok := heapScanTypes[n.NodeType]; ok {
+				errs = append(errs, fmt.Sprintf("(b) %s on %s", n.NodeType, cat.Table))
+			} else if _, ok := indexScanTypes[n.NodeType]; ok {
+				if n.IndexName == cat.Pkey {
+					if n.ActualRows > 1 {
+						errs = append(errs, fmt.Sprintf("(c) pkey %s on %s using %s actual rows=%v", n.NodeType, cat.Table, n.IndexName, n.ActualRows))
+					}
+					if !pkeyPointLookupCond(n.IndexCond, pk) {
+						errs = append(errs, fmt.Sprintf("(e) pkey %s on %s using %s Index Cond %q is not (%s = a.%s)", n.NodeType, cat.Table, n.IndexName, n.IndexCond, pk, pk))
+					}
+					if !here {
+						errs = append(errs, fmt.Sprintf("(f) pkey %s on %s using %s is not under a SubPlan (Parent Relationship %q Subplan Name %q)", n.NodeType, cat.Table, n.IndexName, n.ParentRelationship, n.SubplanName))
+					}
+				} else if !cat.isLeg(n.IndexName) {
+					errs = append(errs, fmt.Sprintf("(d) %s on %s using %s (not pkey or leg)", n.NodeType, cat.Table, n.IndexName))
+				}
 			}
-			return
 		}
-		if !cat.isLeg(n.IndexName) {
-			errs = append(errs, fmt.Sprintf("(d) %s on %s using %s (not pkey or leg)", n.NodeType, cat.Table, n.IndexName))
+		for i := range n.Plans {
+			walk(&n.Plans[i], here)
 		}
-	})
+	}
+	walk(root, false)
 	return errs
+}
+
+// pkeyPointLookupCond reports whether Index Cond is an equality of the pkey
+// column to the outer filter_fulltext alias a.<pk>, allowing quoting,
+// parentheses, and PostgreSQL casts.
+func pkeyPointLookupCond(indexCond, pk string) bool {
+	if indexCond == "" || pk == "" {
+		return false
+	}
+	quoted := regexp.QuoteMeta(pk)
+	ident := `(?:"` + quoted + `"|` + quoted + `)`
+	re := regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_])\(*\s*` + ident + `(?:\s*\)\s*::\s*\w+)?\s*=\s*\(*\s*a\.` + ident + `(?:[^A-Za-z0-9_]|$)`)
+	return re.MatchString(indexCond)
 }
 
 func testdataFile(t *testing.T, name string) []byte {
@@ -167,6 +203,33 @@ func TestExplainGuardHeadPasses(t *testing.T) {
 	cat := loadCatalogFixture(t, "head.catalog.json")
 	if errs := fusionExplainViolations(root, cat); len(errs) > 0 {
 		t.Fatalf("current head plan must PASS, got %v", errs)
+	}
+	wantCond := strings.TrimSpace(string(testdataFile(t, "head.pkey-index-cond.txt")))
+	if wantCond == "" {
+		t.Fatal("testdata/head.pkey-index-cond.txt is empty")
+	}
+	pk := cat.pkeyColumn()
+	saw := 0
+	walkExplainJSON(root, func(n *explainPlanNode) {
+		if n.RelationName != cat.Table {
+			return
+		}
+		if _, ok := indexScanTypes[n.NodeType]; !ok || n.IndexName != cat.Pkey {
+			return
+		}
+		saw++
+		if n.IndexCond != wantCond {
+			t.Errorf("pkey Index Cond = %q, want recorded %q", n.IndexCond, wantCond)
+		}
+		if !pkeyPointLookupCond(n.IndexCond, pk) {
+			t.Errorf("pkey Index Cond %q is not (%s = a.%s)", n.IndexCond, pk, pk)
+		}
+		if n.ParentRelationship != "SubPlan" {
+			t.Errorf("pkey scan Parent Relationship = %q, want SubPlan", n.ParentRelationship)
+		}
+	})
+	if saw == 0 {
+		t.Fatal("head plan has no pkey Index Scan")
 	}
 }
 
@@ -232,5 +295,53 @@ func TestExplainGuardMergeLeftJoinFails(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(errs, "\n"), "(a)") {
 		t.Fatalf("want violation (a) Merge Join, got %v", errs)
+	}
+}
+
+func TestExplainGuardPkeyFilterOnlyFails(t *testing.T) {
+	errs := fusionExplainViolations(loadPlanFixture(t, "pkey_filter_only.json"), syntheticCatalog(t))
+	if len(errs) == 0 {
+		t.Fatal("guard must FAIL a pkey scan with Actual Rows 1 but only a Filter")
+	}
+	joined := strings.Join(errs, "\n")
+	if !strings.Contains(joined, "(e)") {
+		t.Fatalf("want violation (e) Index Cond, got %v", errs)
+	}
+	if strings.Contains(joined, "(c)") {
+		t.Fatalf("rows=1 must not trip (c), got %v", errs)
+	}
+}
+
+func TestExplainGuardPkeyIndexCondConstantFails(t *testing.T) {
+	errs := fusionExplainViolations(loadPlanFixture(t, "pkey_index_cond_constant.json"), syntheticCatalog(t))
+	if len(errs) == 0 {
+		t.Fatal("guard must FAIL a pkey Index Cond on a constant instead of a.<pk>")
+	}
+	joined := strings.Join(errs, "\n")
+	if !strings.Contains(joined, "(e)") {
+		t.Fatalf("want violation (e) Index Cond, got %v", errs)
+	}
+	if strings.Contains(joined, "(c)") {
+		t.Fatalf("rows=1 must not trip (c), got %v", errs)
+	}
+}
+
+func TestPkeyPointLookupCond(t *testing.T) {
+	for _, tc := range []struct {
+		cond string
+		ok   bool
+	}{
+		{`((id)::text = (a.id)::text)`, true},
+		{`("id" = a."id")`, true},
+		{`(id = a.id)`, true},
+		{`(id)::text = a.id`, true},
+		{`((id)::text = 'keyword'::text)`, false},
+		{`(id = 'x')`, false},
+		{``, false},
+		{`(kb_id = a.kb_id)`, false},
+	} {
+		if got := pkeyPointLookupCond(tc.cond, "id"); got != tc.ok {
+			t.Fatalf("pkeyPointLookupCond(%q) = %v, want %v", tc.cond, got, tc.ok)
+		}
 	}
 }

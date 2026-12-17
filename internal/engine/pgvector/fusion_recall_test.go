@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -133,21 +134,112 @@ func TestFusionRecallsKeywordOutsideVectorTop30(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lexicalIDs := make([]string, 0, 3)
-	for _, chunk := range tied.Chunks {
-		id := stringValue(chunk["id"])
-		if id == "keyword" || strings.HasPrefix(id, "tie-") {
-			lexicalIDs = append(lexicalIDs, id)
-		}
+	got := idsOf(tied.Chunks)
+	if len(got) < 3 {
+		t.Fatalf("expected three lexical hits first, got %v", got)
 	}
-	if len(lexicalIDs) < 3 {
-		t.Fatalf("expected three lexical hits first, got %v in %v", lexicalIDs, idsOf(tied.Chunks))
-	}
-	if lexicalIDs[0] != "keyword" || lexicalIDs[1] != "tie-a" || lexicalIDs[2] != "tie-b" {
-		t.Fatalf("tie order = %v, want keyword, tie-a, tie-b", lexicalIDs)
+	if got[0] != "keyword" || got[1] != "tie-a" || got[2] != "tie-b" {
+		t.Fatalf("result prefix = %v, want keyword, tie-a, tie-b", got)
 	}
 
 	explainFusionHNSW(t, ctx, engine, table, keyword, query)
+}
+
+func TestFusionZeroVectorPlaceholderRanksFiniteFirst(t *testing.T) {
+	engine, ctx, cleanup := replicaEngine(t)
+	defer cleanup()
+
+	table := "pgv_bug247_zvec_" + fmt.Sprintf("%d", time.Now().UnixNano())
+	defer engine.DropChunkStore(ctx, table, "")
+	if err := engine.CreateChunkStore(ctx, table, "kb1", 3, "naive"); err != nil {
+		t.Fatal(err)
+	}
+	const keyword = "quizzleword"
+	if _, err := engine.InsertChunks(ctx, []map[string]interface{}{
+		{
+			"id": "zero-lex", "kb_id": "kb1", "doc_id": "doc-z",
+			"content_ltks": keyword + " once",
+			"pagerank_fea": 0.0,
+		},
+		{
+			"id": "finite-lex", "kb_id": "kb1", "doc_id": "doc-f",
+			"content_ltks": keyword + " " + keyword + " " + keyword + " extra tokens for bm25",
+			"q_3_vec":      []float64{1, 0, 0},
+			"pagerank_fea": 0.0,
+		},
+	}, table, "kb1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.db.ExecContext(ctx, fmt.Sprintf("ANALYZE %s", quoteIdent(table))); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := engine.Search(ctx, fusionRequest(table, keyword, []float64{1, 0, 0}, "0.001,1", 0, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Chunks) < 2 {
+		t.Fatalf("want both lexical rows, got %v", idsOf(result.Chunks))
+	}
+	if stringValue(result.Chunks[0]["id"]) != "finite-lex" {
+		t.Fatalf("finite BM25 row must rank first, got %v scores=%v", idsOf(result.Chunks), scoresOf(result.Chunks))
+	}
+	for i, chunk := range result.Chunks {
+		score, ok := numberToFloat(chunk["_score"])
+		if !ok || math.IsNaN(score) || math.IsInf(score, 0) {
+			t.Fatalf("row %d id=%s _score=%v is not finite", i, chunk["id"], chunk["_score"])
+		}
+	}
+}
+
+func TestFusionPagerankOrderAndAdjacentPages(t *testing.T) {
+	engine, ctx, cleanup := replicaEngine(t)
+	defer cleanup()
+
+	table := "pgv_bug247_pr_" + fmt.Sprintf("%d", time.Now().UnixNano())
+	defer engine.DropChunkStore(ctx, table, "")
+	if err := engine.CreateChunkStore(ctx, table, "kb1", 3, "naive"); err != nil {
+		t.Fatal(err)
+	}
+	const keyword = "quizzleword"
+	if _, err := engine.InsertChunks(ctx, []map[string]interface{}{
+		{
+			"id": "lex-score", "kb_id": "kb1", "doc_id": "doc-s",
+			"content_ltks": keyword + " score",
+			"q_3_vec":      []float64{0.9, 0.4358898943540673, 0},
+			"pagerank_fea": 0.0,
+		},
+		{
+			"id": "lex-rank", "kb_id": "kb1", "doc_id": "doc-r",
+			"content_ltks": keyword + " rank",
+			"q_3_vec":      []float64{0.8, 0.6, 0},
+			"pagerank_fea": 1.0,
+		},
+	}, table, "kb1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.db.ExecContext(ctx, fmt.Sprintf("ANALYZE %s", quoteIdent(table))); err != nil {
+		t.Fatal(err)
+	}
+
+	page0, err := engine.Search(ctx, fusionRequest(table, keyword, []float64{1, 0, 0}, "0.001,1", 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page0.Chunks) != 1 || stringValue(page0.Chunks[0]["id"]) != "lex-rank" {
+		t.Fatalf("limit 1 must return the Go winner lex-rank, got %v", idsOf(page0.Chunks))
+	}
+
+	page1, err := engine.Search(ctx, fusionRequest(table, keyword, []float64{1, 0, 0}, "0.001,1", 1, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page1.Chunks) != 1 || stringValue(page1.Chunks[0]["id"]) != "lex-score" {
+		t.Fatalf("offset 1 limit 1 must return lex-score, got %v", idsOf(page1.Chunks))
+	}
+	if stringValue(page0.Chunks[0]["id"]) == stringValue(page1.Chunks[0]["id"]) {
+		t.Fatal("adjacent pages duplicated a row")
+	}
 }
 
 func explainFusionHNSW(t *testing.T, ctx context.Context, engine *Engine, table, keyword string, query []float64) {
@@ -319,6 +411,54 @@ func boolValue(value interface{}) bool {
 	default:
 		return false
 	}
+}
+
+func replicaEngine(t *testing.T) (*Engine, context.Context, func()) {
+	t.Helper()
+	dsn := strings.TrimSpace(os.Getenv("RAGFLOW_TEST_PGVECTOR_DSN"))
+	if dsn == "" {
+		t.Skip("RAGFLOW_TEST_PGVECTOR_DSN is not set")
+	}
+	t.Setenv("PGVECTOR_DSN", dsn)
+	engine, err := NewEngine(config.PGVectorConfig{SSLMode: "disable"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	return engine, ctx, func() {
+		cancel()
+		engine.Close()
+	}
+}
+
+func fusionRequest(table, keyword string, query []float64, weights string, offset, limit int) *types.SearchRequest {
+	return &types.SearchRequest{
+		IndexNames:   []string{table},
+		KbIDs:        []string{"kb1"},
+		SelectFields: []string{"id", "content_ltks", "pagerank_fea"},
+		Offset:       offset,
+		Limit:        limit,
+		MatchExprs: []interface{}{
+			&types.MatchTextExpr{Fields: []string{"content_ltks"}, MatchingText: keyword, TopN: 100},
+			&types.MatchDenseExpr{
+				VectorColumnName:  "q_3_vec",
+				EmbeddingData:     query,
+				EmbeddingDataType: "float",
+				TopN:              1024,
+				ExtraOptions:      map[string]interface{}{"similarity": 0.0},
+			},
+			&types.FusionExpr{Method: "weighted_sum", TopN: 1024,
+				FusionParams: map[string]interface{}{"weights": weights}},
+		},
+	}
+}
+
+func scoresOf(chunks []map[string]interface{}) []interface{} {
+	out := make([]interface{}, 0, len(chunks))
+	for _, chunk := range chunks {
+		out = append(out, chunk["_score"])
+	}
+	return out
 }
 
 func idsOf(chunks []map[string]interface{}) []string {

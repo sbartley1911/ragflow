@@ -1,14 +1,14 @@
 {
-  "table": "pgv_bug247_1797521800043079727",
-  "pkey": "pgv_bug247_1797521800043079727_pkey",
+  "table": "pgv_bug247_1797524217683863039",
+  "pkey": "pgv_bug247_1797524217683863039_pkey",
   "legs": {
-    "ix_pgv_bug247_1797521800043079727_content_ltks_bm25": "bm25",
-    "ix_pgv_bug247_1797521800043079727_content_sm_ltks_bm25": "bm25",
-    "ix_pgv_bug247_1797521800043079727_important_kwd_bm25": "bm25",
-    "ix_pgv_bug247_1797521800043079727_important_tks_bm25": "bm25",
-    "ix_pgv_bug247_1797521800043079727_q_3_vec_graph": "hnsw",
-    "ix_pgv_bug247_1797521800043079727_question_tks_bm25": "bm25",
-    "ix_pgv_bug247_1797521800043079727_title_sm_tks_bm25": "bm25",
-    "ix_pgv_bug247_1797521800043079727_title_tks_bm25": "bm25"
+    "ix_pgv_bug247_1797524217683863039_content_ltks_bm25": "bm25",
+    "ix_pgv_bug247_1797524217683863039_content_sm_ltks_bm25": "bm25",
+    "ix_pgv_bug247_1797524217683863039_important_kwd_bm25": "bm25",
+    "ix_pgv_bug247_1797524217683863039_important_tks_bm25": "bm25",
+    "ix_pgv_bug247_1797524217683863039_q_3_vec_graph": "hnsw",
+    "ix_pgv_bug247_1797524217683863039_question_tks_bm25": "bm25",
+    "ix_pgv_bug247_1797524217683863039_title_sm_tks_bm25": "bm25",
+    "ix_pgv_bug247_1797524217683863039_title_tks_bm25": "bm25"
   }
 }

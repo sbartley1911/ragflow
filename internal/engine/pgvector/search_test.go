@@ -189,6 +189,19 @@ func TestSortScoredChunksLexicalFirstDespitePagerank(t *testing.T) {
 	}
 }
 
+func TestSortScoredChunksPageRankBreaksEqualLexicalScore(t *testing.T) {
+	// Justinian's F2 case: two lexical rows (score .9, rank 0) and
+	// (score .8, rank 1). The Go key is score+pagerank, so rank 1 wins.
+	chunks := []map[string]interface{}{
+		{"id": "lex-score", "_score": 0.9, "pagerank_fea": 0.0, lexicalFlagField: true},
+		{"id": "lex-rank", "_score": 0.8, "pagerank_fea": 1.0, lexicalFlagField: true},
+	}
+	sortScoredChunks(chunks)
+	if chunks[0]["id"] != "lex-rank" || chunks[1]["id"] != "lex-score" {
+		t.Fatalf("order = %v, %v, want lex-rank, lex-score", chunks[0]["id"], chunks[1]["id"])
+	}
+}
+
 func TestSearchKeepsBM25LegUnderTinyTextWeight(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {
@@ -287,14 +300,17 @@ func TestSearchFusionSQLShapeUnderTinyWeight(t *testing.T) {
 		"WITH filter_fulltext AS",
 		"filter_vector AS",
 		"FULL OUTER JOIN",
-		`(SELECT 1 - (t."q_3_vec" <=>`,
-		`FROM "t1" t WHERE t."id" = a."id")`,
+		`NULLIF(b._score, 'NaN'::float8)`,
+		`NULLIF(1 - (t."q_3_vec" <=>`,
+		`'NaN'::float8) FROM "t1" t WHERE t."id" = a."id")`,
 		`CASE WHEN a."id" IS NOT NULL THEN`,
 		`(a._score IS NOT NULL AND a._score > 0) AS "_lexical"`,
-		`ORDER BY (a._score IS NOT NULL AND a._score > 0) DESC, _score DESC, COALESCE(a."id", b."id") ASC`,
+		`) AS fused ORDER BY "_lexical" DESC, (_score + COALESCE("pagerank_fea", 0)) DESC, "id" ASC`,
 		"LIMIT 30 OFFSET 0",
 		"* 0 +", // textWeight = 1-1 = 0
 		"* 1)",  // vectorWeight = 1
+		`COALESCE(NULLIF((`,
+		`'NaN'::float8), 0) AS _score`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("fusion SQL missing %q in\n%s", want, got)
@@ -467,7 +483,111 @@ func TestSearchFusionLegSQL(t *testing.T) {
 		assertSQLHas(t, got, "to_bm25query")
 		assertSQLHas(t, got, "<@>")
 		assertSQLHas(t, got, "<=>")
+		assertSQLHas(t, got, "NULLIF(b._score, 'NaN'::float8)")
+		assertSQLHas(t, got, "NULLIF(1 - (")
+		if regexp.MustCompile(`to_bm25query\([^)]*'[^']*'`).MatchString(got) {
+			t.Fatalf("to_bm25query must not take a field-derived string literal:\n%s", got)
+		}
 	})
+}
+
+func TestSearchClampedVectorWeightMatchesUnitCap(t *testing.T) {
+	sqlOf := func(t *testing.T, weights string) string {
+		t.Helper()
+		db, mock, dump := newSQLCapture(t)
+		engine := newEngineWithDB(config.PGVectorConfig{}, db)
+		expectTableColumns(mock, "t1", chunkSearchColumns()...)
+		expectTableColumns(mock, "t1", chunkSearchColumns()...)
+		expectLexemeProbe(mock, "hello", `'hello':1`)
+		expectTx(mock, true)
+		mock.ExpectQuery(`to_bm25query`).WillReturnRows(
+			sqlmock.NewRows([]string{"id", "pagerank_fea", "_score", lexicalFlagField}).
+				AddRow("kw", 0, 0, true))
+		mock.ExpectCommit()
+		if _, err := engine.Search(context.Background(), hybridRequest(weights, 2, 10, 10)); err != nil {
+			t.Fatal(err)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
+		return dump.String()
+	}
+	over := sqlOf(t, "0.2,1.2")
+	capped := sqlOf(t, "0.2,1")
+	for _, sql := range []string{over, capped} {
+		assertSQLHas(t, sql, "* 0 +")
+		assertSQLHas(t, sql, "* 1)")
+		assertSQLLacks(t, sql, "* 1.2")
+		assertSQLLacks(t, sql, "* 0.2 +")
+	}
+}
+
+func TestSearchNegativeVectorWeightZeroPointThreeIsTextOnly(t *testing.T) {
+	db, mock, dump := newSQLCapture(t)
+	engine := newEngineWithDB(config.PGVectorConfig{}, db)
+	expectTableColumns(mock, "t1", chunkSearchColumns()...)
+	expectLexemeProbe(mock, "hello", `'hello':1`)
+	expectTx(mock, false)
+	mock.ExpectQuery(`to_bm25query`).WillReturnRows(
+		sqlmock.NewRows([]string{"id", "pagerank_fea", "_score"}).AddRow("kw", 0, 1.2))
+	mock.ExpectCommit()
+	if _, err := engine.Search(context.Background(), hybridRequest("0.5,-0.3", 10, 10, 10)); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+	got := dump.String()
+	assertSQLHas(t, got, "to_bm25query")
+	assertSQLLacks(t, got, "<=>")
+}
+
+func TestSearchTextWeightAboveOneUsesComplementOfClampedVector(t *testing.T) {
+	db, mock, dump := newSQLCapture(t)
+	engine := newEngineWithDB(config.PGVectorConfig{}, db)
+	expectTableColumns(mock, "t1", chunkSearchColumns()...)
+	expectTableColumns(mock, "t1", chunkSearchColumns()...)
+	expectLexemeProbe(mock, "hello", `'hello':1`)
+	expectTx(mock, true)
+	mock.ExpectQuery(`to_bm25query`).WillReturnRows(
+		sqlmock.NewRows([]string{"id", "pagerank_fea", "_score", lexicalFlagField}).
+			AddRow("kw", 0, 0.5, true))
+	mock.ExpectCommit()
+	if _, err := engine.Search(context.Background(), hybridRequest("1.5,0.5", 10, 10, 10)); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+	got := dump.String()
+	assertSQLHas(t, got, "* 0.5 +")
+	assertSQLHas(t, got, "* 0.5)")
+	assertSQLLacks(t, got, "* 1.5")
+}
+
+func TestSearchRejectsUnsafeFullTextField(t *testing.T) {
+	for _, field := range []string{`content"ltks`, "content ltks", "content;ltks"} {
+		t.Run(field, func(t *testing.T) {
+			db, mock, dump := newSQLCapture(t)
+			engine := newEngineWithDB(config.PGVectorConfig{}, db)
+			expectTableColumns(mock, "t1", chunkSearchColumns()...)
+			expectTableColumns(mock, "t1", chunkSearchColumns()...)
+			req := hybridRequest("0.001,1", 10, 10, 10)
+			req.MatchExprs[0].(*types.MatchTextExpr).Fields = []string{field}
+			_, err := engine.Search(context.Background(), req)
+			if err == nil {
+				t.Fatal("expected invalid fulltext field error")
+			}
+			if !strings.Contains(err.Error(), "invalid fulltext field") {
+				t.Fatalf("err = %v", err)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+			got := dump.String()
+			assertSQLLacks(t, got, "to_bm25query", "<@>", field)
+		})
+	}
 }
 
 func TestSearchNonFiniteWeightsAreMalformed(t *testing.T) {
@@ -497,7 +617,10 @@ func TestSearchNonFiniteWeightsAreMalformed(t *testing.T) {
 			assertSQLHas(t, got, "<=>")
 			assertSQLHas(t, got, "* 0.5 +")
 			assertSQLHas(t, got, "* 0.5)")
-			assertSQLLacks(t, got, "Inf", "NaN")
+			assertSQLLacks(t, got, "Inf")
+			if strings.Contains(strings.ReplaceAll(got, "'NaN'::float8", ""), "NaN") {
+				t.Fatalf("SQL must not contain NaN except the NULLIF sentinel:\n%s", got)
+			}
 		})
 	}
 }
