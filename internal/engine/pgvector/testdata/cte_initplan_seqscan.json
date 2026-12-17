@@ -1,0 +1,48 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Hash Join",
+      "Join Type": "Inner",
+      "Actual Rows": 1027,
+      "Actual Loops": 1,
+      "Plans": [
+        {
+          "Node Type": "Limit",
+          "Parent Relationship": "InitPlan",
+          "Subplan Name": "CTE filter_fulltext",
+          "Actual Rows": 3,
+          "Actual Loops": 1,
+          "Plans": [
+            {
+              "Node Type": "Index Scan",
+              "Relation Name": "chunk",
+              "Index Name": "chunk_content_ltks_bm25",
+              "Actual Rows": 3,
+              "Actual Loops": 1
+            }
+          ]
+        },
+        {
+          "Node Type": "CTE Scan",
+          "Parent Relationship": "Outer",
+          "Actual Rows": 1024,
+          "Actual Loops": 1
+        },
+        {
+          "Node Type": "Hash",
+          "Parent Relationship": "Inner",
+          "Actual Rows": 20043,
+          "Actual Loops": 1,
+          "Plans": [
+            {
+              "Node Type": "Seq Scan",
+              "Relation Name": "chunk",
+              "Actual Rows": 20043,
+              "Actual Loops": 1
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

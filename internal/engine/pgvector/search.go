@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -38,6 +39,10 @@ type searchPlan struct {
 var (
 	boostSuffixRegex = regexp.MustCompile(`[~^]\d+(?:\.\d+)?`)
 	fieldSpecRegex   = regexp.MustCompile(`^(.+?)(?:\^(\d+(?:\.\d+)?))?$`)
+	// fullTextFieldNameRegex is the allowlist for MatchTextExpr field names
+	// after an optional ^boost is stripped. Anything else is rejected before
+	// BM25 SQL is built (F5).
+	fullTextFieldNameRegex = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	// tsvectorLexemeRegex captures the lexemes of a tsvector's text rendering:
 	// each lexeme is single-quoted with embedded quotes doubled, positions and
 	// weights trail the closing quote ('lex':2,4A 'don''t':1).
@@ -79,11 +84,23 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 	types.LogSearchRequest("PGVector", req)
 	plan := parseSearchPlan(req.MatchExprs)
 	if plan.fusion != nil {
-		weight := fusionVectorWeight(plan.fusion)
-		if weight <= 0 {
-			plan.dense, plan.fusion = nil, nil
-		} else if weight >= 1 {
-			plan.text, plan.fusion = nil, nil
+		textW, vectorW, ok := parseFusionWeights(plan.fusion)
+		if ok {
+			// Evaluate both gates before clearing anything. A malformed pair
+			// (ok=false) keeps both legs, matching fusionVectorWeight's 0.5
+			// fallback. Valid "0,0" / "0,-1" turn both off and take
+			// searchTable's default: searchFilterOnly (search.go:209-210).
+			textOn := plan.text != nil && textW > 0
+			vecOn := plan.dense != nil && vectorW > 0
+			if !textOn {
+				plan.text = nil
+			}
+			if !vecOn {
+				plan.dense = nil
+			}
+			if !textOn || !vecOn {
+				plan.fusion = nil
+			}
 		}
 	}
 
@@ -167,6 +184,7 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 		// score + pagerank (the ES rescore equivalent) and cut to the limit.
 		sortScoredChunks(result.Chunks)
 	}
+	stripLexicalFlags(result.Chunks)
 	return result, nil
 }
 
@@ -296,6 +314,9 @@ func (e *Engine) fullTextCTE(ctx context.Context, tableName, kind string, output
 	if len(fields) == 0 {
 		return "", fmt.Errorf("pgvector: fulltext expression carries no fields")
 	}
+	if err := validateFullTextFields(fields); err != nil {
+		return "", err
+	}
 	fieldsExpr := selectFieldsSQL(output)
 	query := fullTextQuery(text)
 	minimumShouldMatch := formatMinimumShouldMatch(text)
@@ -334,8 +355,9 @@ func (e *Engine) pgFullTextCTE(ctx context.Context, tableName, idColumn, fieldsE
 			matches = append(matches, fmt.Sprintf("%s @@ plainto_tsquery('simple', $%d)", quoteIdent(field), n))
 		}
 		indexName := regularIndexName(tableName, field+"_bm25")
-		n := args.add(query)
-		distance := fmt.Sprintf("%s <@> to_bm25query($%d, '%s')", quoteIdent(field), n, indexName)
+		queryN := args.add(query)
+		indexN := args.add(indexName)
+		distance := fmt.Sprintf("%s <@> to_bm25query($%d, $%d)", quoteIdent(field), queryN, indexN)
 		branches = append(branches, fmt.Sprintf("(SELECT %s, (-1 * (%s) * %s) AS _score FROM %s WHERE (%s) AND (%s) ORDER BY %s ASC LIMIT %d)",
 			fieldsExpr, distance, weights[i], quoteIdent(tableName), filterPart, strings.Join(matches, joiner), distance, perColumnLimit))
 	}
@@ -479,29 +501,64 @@ func (e *Engine) searchFusion(ctx context.Context, tableName, kind string, outpu
 		return nil, 0, err
 	}
 
-	// Normalize the full-text score by this table's maximum to [0,1] before
-	// the weighted sum: a raw bm25 (or small ts_rank) fused directly with the
-	// [0,1] cosine similarity lets any fulltext hit outrank every vector-only
-	// row. The divisor falls back to 1 when fulltext is empty or all-zero so
-	// vector-only rows keep a numeric score.
-	vectorWeight := fusionVectorWeight(plan.fusion)
-	textWeight := 1 - vectorWeight
-	fused := fmt.Sprintf("(COALESCE(a._score, 0) / COALESCE(NULLIF((SELECT MAX(_score) FROM filter_fulltext), 0), 1) * %s + COALESCE(b._score, 0) * %s)",
-		formatFloat(textWeight), formatFloat(vectorWeight))
-	projection := make([]string, 0, len(output)+1)
-	for _, field := range output {
-		projection = append(projection, fmt.Sprintf("COALESCE(a.%s, b.%s) AS %s", quoteIdent(field), quoteIdent(field), quoteIdent(field)))
-	}
-	projection = append(projection, fused+" AS _score")
-	idColumn := quoteIdent(identifierColumn(kind))
-	query := fmt.Sprintf("WITH filter_fulltext AS (%s), filter_vector AS (%s) SELECT %s FROM filter_fulltext a FULL OUTER JOIN filter_vector b ON a.%s = b.%s ORDER BY _score DESC LIMIT %d OFFSET %d",
-		fulltextSQL, vectorSQL, strings.Join(projection, ", "), idColumn, idColumn, minPositive(limit, plan.fusion.TopN), offset)
+	query := e.buildFusionSQL(tableName, kind, output, fulltextSQL, vectorSQL, vector, plan, offset, limit, args)
 	rows, err := e.queryRowsKNN(ctx, query, args.values...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("pgvector: fusion search %s: %w", tableName, err)
 	}
 	chunks := decodeRows(rows, kind)
 	return chunks, int64(len(chunks)), nil
+}
+
+const lexicalFlagField = "pgvector.lexical"
+
+// buildFusionSQL is the hybrid SELECT: independent BM25 and KNN CTEs, a
+// FULL OUTER JOIN on id, and a point lookup on the chunk table for the
+// cosine of text-CTE rows the vector CTE missed. That lookup is never an
+// ORDER BY over the table, so it cannot change the vector CTE's HNSW plan.
+// When both legs ran, lexical matches (strictly positive BM25) sort first.
+func (e *Engine) buildFusionSQL(tableName, kind string, output []string, fulltextSQL, vectorSQL, vector string, plan searchPlan, offset, limit int, args *sqlArgs) string {
+	textWeight, vectorWeight := fusionScoringWeights(plan.fusion)
+	threshold := denseSimilarity(plan.dense)
+	idColumn := quoteIdent(identifierColumn(kind))
+	vectorCol := quoteIdent(plan.dense.VectorColumnName)
+	txt := "(COALESCE(a._score, 0) / COALESCE(NULLIF((SELECT MAX(_score) FROM filter_fulltext), 0), 1))"
+	fallbackN := args.add(vector)
+	threshN := args.add(threshold)
+	// Correlated pkey lookup, not a LEFT JOIN of the chunk table: Postgres
+	// would otherwise Merge-join every fused row against the whole heap
+	// (F-2). The subquery is bound to a.id, so it runs only for text-CTE
+	// rows; vector-only rows keep b._score.
+	// Undefined cosine (zero-vector placeholder) is NaN; NULLIF maps it to
+	// NULL so the threshold CASE contributes 0 instead of ranking it first.
+	fallbackSim := fmt.Sprintf("(SELECT NULLIF(1 - (t.%s %s $%d), 'NaN'::float8) FROM %s t WHERE t.%s = a.%s)",
+		vectorCol, e.distanceOp(), fallbackN, quoteIdent(tableName), idColumn, idColumn)
+	knnScore := "NULLIF(b._score, 'NaN'::float8)"
+	vecRaw := fmt.Sprintf("COALESCE(%s, CASE WHEN a.%s IS NOT NULL THEN %s END)", knnScore, idColumn, fallbackSim)
+	vec := fmt.Sprintf("(CASE WHEN %s >= $%d THEN %s ELSE 0 END)", vecRaw, threshN, vecRaw)
+	fused := fmt.Sprintf("COALESCE(NULLIF((%s * %s + %s * %s), 'NaN'::float8), 0)", txt, formatFloat(textWeight), vec, formatFloat(vectorWeight))
+	lexical := "(a._score IS NOT NULL AND a._score > 0)"
+	projection := make([]string, 0, len(output)+2)
+	for _, field := range output {
+		projection = append(projection, fmt.Sprintf("COALESCE(a.%s, b.%s) AS %s", quoteIdent(field), quoteIdent(field), quoteIdent(field)))
+	}
+	projection = append(projection, fused+" AS _score", lexical+" AS "+quoteIdent(lexicalFlagField))
+	fusionTopN := 0
+	if plan.fusion != nil {
+		fusionTopN = plan.fusion.TopN
+	}
+	rankTerm := "0"
+	if containsString(output, "pagerank_fea") {
+		rankTerm = fmt.Sprintf("COALESCE(%s, 0)", quoteIdent("pagerank_fea"))
+	}
+	// ORDER BY must use the fused projection, not a._score/b._score: a bare
+	// `_score` in an expression is ambiguous across the FULL OUTER JOIN.
+	return fmt.Sprintf(
+		"WITH filter_fulltext AS (%s), filter_vector AS (%s) SELECT * FROM (SELECT %s FROM filter_fulltext a FULL OUTER JOIN filter_vector b ON a.%s = b.%s) AS fused ORDER BY %s DESC, (_score + %s) DESC, %s COLLATE \"C\" ASC LIMIT %d OFFSET %d",
+		fulltextSQL, vectorSQL, strings.Join(projection, ", "),
+		idColumn, idColumn,
+		quoteIdent(lexicalFlagField), rankTerm, idColumn,
+		minPositive(limit, fusionTopN), offset)
 }
 
 // searchMemoryFullText matches memory content with the built-in tsvector
@@ -544,8 +601,7 @@ func (e *Engine) searchMemoryFusion(ctx context.Context, tableName, kind string,
 	if err != nil {
 		return nil, 0, err
 	}
-	vectorWeight := fusionVectorWeight(plan.fusion)
-	textWeight := 1 - vectorWeight
+	textWeight, vectorWeight := fusionScoringWeights(plan.fusion)
 	threshold := denseSimilarity(plan.dense)
 	column := quoteIdent(plan.dense.VectorColumnName)
 	numCandidates := positiveOr(plan.dense.TopN, limit) + positiveOr(plan.text.TopN, limit)
@@ -668,6 +724,17 @@ func parseFullTextFields(text *types.MatchTextExpr) ([]string, []string) {
 	return fields, weights
 }
 
+// validateFullTextFields rejects field names that are not a plain SQL
+// identifier after ^boost is stripped, before any BM25 SQL is built.
+func validateFullTextFields(fields []string) error {
+	for _, field := range fields {
+		if !fullTextFieldNameRegex.MatchString(field) {
+			return fmt.Errorf("pgvector: invalid fulltext field %q", field)
+		}
+	}
+	return nil
+}
+
 // formatMinimumShouldMatch renders the minimum_should_match option in the
 // percent form the SQL full-text rank formula expects.
 func formatMinimumShouldMatch(text *types.MatchTextExpr) string {
@@ -777,28 +844,105 @@ func denseSimilarity(dense *types.MatchDenseExpr) float64 {
 	return 0
 }
 
+// parseFusionWeights reads a "text,vector" pair. ok is true only when there
+// are exactly two tokens and both parse as finite floats. NaN and ±Inf are
+// malformed so they never reach formatFloat or the SQL text.
+func parseFusionWeights(fusion *types.FusionExpr) (textW, vectorW float64, ok bool) {
+	if fusion == nil || fusion.FusionParams == nil {
+		return 0, 0, false
+	}
+	parts := strings.Split(stringValue(fusion.FusionParams["weights"]), ",")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	textW, err1 := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
+	vectorW, err2 := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	if math.IsNaN(textW) || math.IsInf(textW, 0) || math.IsNaN(vectorW) || math.IsInf(vectorW, 0) {
+		return 0, 0, false
+	}
+	return textW, vectorW, true
+}
+
 // fusionVectorWeight reads the vector side of a "text,vector" fusion weight
 // pair, defaulting to an even split on any malformed input.
 func fusionVectorWeight(fusion *types.FusionExpr) float64 {
-	if fusion == nil || fusion.FusionParams == nil {
+	_, vectorW, ok := parseFusionWeights(fusion)
+	if !ok {
 		return 0.5
 	}
-	weights := strings.Split(stringValue(fusion.FusionParams["weights"]), ",")
-	if len(weights) != 2 {
-		return 0.5
-	}
-	weight, err := strconv.ParseFloat(strings.TrimSpace(weights[1]), 64)
-	if err != nil {
-		return 0.5
-	}
-	return weight
+	return vectorW
 }
 
-// sortScoredChunks orders scored chunks by their ranking key, descending.
+// clampFusionVectorWeight bounds a parsed vector weight to [0, 1] for the
+// scoring formula. Gates still use the unclamped parsed values.
+func clampFusionVectorWeight(vectorW float64) float64 {
+	switch {
+	case vectorW < 0:
+		return 0
+	case vectorW > 1:
+		return 1
+	default:
+		return vectorW
+	}
+}
+
+// fusionScoringWeights is the (text, vector) pair used in the fused score:
+// vector weight clamped to [0, 1], text weight 1 minus that clamp.
+func fusionScoringWeights(fusion *types.FusionExpr) (textWeight, vectorWeight float64) {
+	vectorWeight = clampFusionVectorWeight(fusionVectorWeight(fusion))
+	return 1 - vectorWeight, vectorWeight
+}
+
+// sortScoredChunks orders scored chunks by lexical match first (so pagerank
+// cannot promote a vector-only row over a BM25 hit), then score+pagerank
+// descending, then id ascending.
 func sortScoredChunks(chunks []map[string]interface{}) {
 	sort.SliceStable(chunks, func(i, j int) bool {
-		return scoredChunkSortKey(chunks[i]) > scoredChunkSortKey(chunks[j])
+		li, lj := lexicalFlag(chunks[i]), lexicalFlag(chunks[j])
+		if li != lj {
+			return li && !lj
+		}
+		si, sj := scoredChunkSortKey(chunks[i]), scoredChunkSortKey(chunks[j])
+		if si != sj {
+			return si > sj
+		}
+		return chunkSortID(chunks[i]) < chunkSortID(chunks[j])
 	})
+}
+
+func lexicalFlag(chunk map[string]interface{}) bool {
+	value, ok := chunk[lexicalFlagField]
+	if !ok {
+		return false
+	}
+	switch flag := value.(type) {
+	case bool:
+		return flag
+	case int:
+		return flag != 0
+	case int64:
+		return flag != 0
+	case float64:
+		return flag != 0
+	default:
+		return false
+	}
+}
+
+func chunkSortID(chunk map[string]interface{}) string {
+	if id := stringValue(chunk["id"]); id != "" {
+		return id
+	}
+	return stringValue(chunk["skill_id"])
+}
+
+func stripLexicalFlags(chunks []map[string]interface{}) {
+	for _, chunk := range chunks {
+		delete(chunk, lexicalFlagField)
+	}
 }
 
 // scoredChunkSortKey is a chunk's merged ranking key: _score plus

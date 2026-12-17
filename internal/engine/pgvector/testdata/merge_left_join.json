@@ -1,0 +1,26 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Merge Join",
+      "Join Type": "Left",
+      "Actual Rows": 1027,
+      "Actual Loops": 1,
+      "Plans": [
+        {
+          "Node Type": "Sort",
+          "Parent Relationship": "Outer",
+          "Actual Rows": 1027,
+          "Actual Loops": 1
+        },
+        {
+          "Node Type": "Index Scan",
+          "Parent Relationship": "Inner",
+          "Relation Name": "chunk",
+          "Index Name": "chunk_pkey",
+          "Actual Rows": 1,
+          "Actual Loops": 1
+        }
+      ]
+    }
+  }
+]

@@ -1,0 +1,14 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Index Scan",
+      "Parent Relationship": "SubPlan",
+      "Subplan Name": "SubPlan 1",
+      "Relation Name": "chunk",
+      "Index Name": "chunk_pkey",
+      "Index Cond": "((id)::text = (a.id)::text)",
+      "Actual Rows": 1.01,
+      "Actual Loops": 1
+    }
+  }
+]
