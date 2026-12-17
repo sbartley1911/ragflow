@@ -11,6 +11,8 @@ package pgvector
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"os"
 	"regexp"
 	"strings"
@@ -67,6 +69,46 @@ func chunkSearchColumns() []string {
 	return []string{"id", "kb_id", "content_ltks", "pagerank_fea", "q_3_vec"}
 }
 
+func newSQLCapture(t *testing.T) (*sql.DB, sqlmock.Sqlmock, *strings.Builder) {
+	t.Helper()
+	dump := &strings.Builder{}
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherFunc(
+		func(expectedSQL, actualSQL string) error {
+			dump.WriteString(actualSQL)
+			dump.WriteByte('\n')
+			re, err := regexp.Compile(expectedSQL)
+			if err != nil {
+				return err
+			}
+			if !re.MatchString(actualSQL) {
+				return fmt.Errorf("sql mock: expected match %q, got %q", expectedSQL, actualSQL)
+			}
+			return nil
+		},
+	)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db, mock, dump
+}
+
+func assertSQLHas(t *testing.T, dump, token string) {
+	t.Helper()
+	if !strings.Contains(dump, token) {
+		t.Fatalf("SQL missing %q in\n%s", token, dump)
+	}
+}
+
+func assertSQLLacks(t *testing.T, dump string, tokens ...string) {
+	t.Helper()
+	for _, token := range tokens {
+		if strings.Contains(dump, token) {
+			t.Fatalf("SQL must not contain %q in\n%s", token, dump)
+		}
+	}
+}
+
 func hybridRequest(weights string, denseTopN, fusionTopN, limit int) *types.SearchRequest {
 	return &types.SearchRequest{
 		IndexNames:   []string{"t1"},
@@ -108,6 +150,11 @@ func TestParseFusionWeights(t *testing.T) {
 		{weights: "0.2,0.3,0.5", vectorWant: 0.5},
 		{weights: "", vectorWant: 0.5},
 		{weights: "0.5,-1", text: 0.5, vec: -1, ok: true, vectorWant: -1},
+		{weights: "0.001,+Inf", vectorWant: 0.5},
+		{weights: "0.001,Inf", vectorWant: 0.5},
+		{weights: "0.001,NaN", vectorWant: 0.5},
+		{weights: "NaN,1", vectorWant: 0.5},
+		{weights: "-Inf,0", vectorWant: 0.5},
 	}
 	for _, test := range cases {
 		var fusion *types.FusionExpr
@@ -333,5 +380,124 @@ func TestSearchEmptyTextQuerySkipsBM25(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSearchBothLegsOffRunsFilterOnly(t *testing.T) {
+	for _, weights := range []string{"0,0", "0,-1"} {
+		t.Run(weights, func(t *testing.T) {
+			db, mock, dump := newSQLCapture(t)
+			engine := newEngineWithDB(config.PGVectorConfig{}, db)
+			expectTableColumns(mock, "t1", chunkSearchColumns()...)
+			mock.ExpectQuery(`SELECT COUNT`).WillReturnRows(
+				sqlmock.NewRows([]string{"count"}).AddRow(1))
+			expectTableColumns(mock, "t1", chunkSearchColumns()...)
+			expectTx(mock, false)
+			mock.ExpectQuery(`SELECT "id" FROM`).WillReturnRows(
+				sqlmock.NewRows([]string{"id"}).AddRow("x"))
+			mock.ExpectCommit()
+			if _, err := engine.Search(context.Background(), hybridRequest(weights, 10, 10, 10)); err != nil {
+				t.Fatal(err)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+			assertSQLLacks(t, dump.String(), "<@>", "to_bm25query", "<=>")
+		})
+	}
+}
+
+func TestSearchFusionLegSQL(t *testing.T) {
+	t.Run("0,1", func(t *testing.T) {
+		db, mock, dump := newSQLCapture(t)
+		engine := newEngineWithDB(config.PGVectorConfig{}, db)
+		expectTableColumns(mock, "t1", chunkSearchColumns()...)
+		expectTx(mock, true)
+		mock.ExpectQuery(`q_3_vec`).WillReturnRows(
+			sqlmock.NewRows([]string{"id", "pagerank_fea", "_score"}).AddRow("v1", 0, 0.9))
+		mock.ExpectCommit()
+		if _, err := engine.Search(context.Background(), hybridRequest("0,1", 10, 10, 10)); err != nil {
+			t.Fatal(err)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
+		got := dump.String()
+		assertSQLHas(t, got, "<=>")
+		assertSQLLacks(t, got, "<@>", "to_bm25query")
+	})
+	t.Run("1,0", func(t *testing.T) {
+		db, mock, dump := newSQLCapture(t)
+		engine := newEngineWithDB(config.PGVectorConfig{}, db)
+		expectTableColumns(mock, "t1", chunkSearchColumns()...)
+		expectLexemeProbe(mock, "hello", `'hello':1`)
+		expectTx(mock, false)
+		mock.ExpectQuery(`to_bm25query`).WillReturnRows(
+			sqlmock.NewRows([]string{"id", "pagerank_fea", "_score"}).AddRow("kw", 0, 1.2))
+		mock.ExpectCommit()
+		if _, err := engine.Search(context.Background(), hybridRequest("1,0", 10, 10, 10)); err != nil {
+			t.Fatal(err)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
+		got := dump.String()
+		assertSQLHas(t, got, "to_bm25query")
+		assertSQLHas(t, got, "<@>")
+		assertSQLLacks(t, got, "<=>")
+	})
+	t.Run("0.001,1", func(t *testing.T) {
+		db, mock, dump := newSQLCapture(t)
+		engine := newEngineWithDB(config.PGVectorConfig{}, db)
+		expectTableColumns(mock, "t1", chunkSearchColumns()...)
+		expectTableColumns(mock, "t1", chunkSearchColumns()...)
+		expectLexemeProbe(mock, "hello", `'hello':1`)
+		expectTx(mock, true)
+		mock.ExpectQuery(`to_bm25query`).WillReturnRows(
+			sqlmock.NewRows([]string{"id", "pagerank_fea", "_score", lexicalFlagField}).
+				AddRow("kw", 0, 0, true))
+		mock.ExpectCommit()
+		if _, err := engine.Search(context.Background(), hybridRequest("0.001,1", 2, 10, 10)); err != nil {
+			t.Fatal(err)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
+		got := dump.String()
+		assertSQLHas(t, got, "to_bm25query")
+		assertSQLHas(t, got, "<@>")
+		assertSQLHas(t, got, "<=>")
+	})
+}
+
+func TestSearchNonFiniteWeightsAreMalformed(t *testing.T) {
+	for _, weights := range []string{"0.001,+Inf", "0.001,Inf", "0.001,NaN", "NaN,1", "-Inf,0"} {
+		t.Run(weights, func(t *testing.T) {
+			db, mock, dump := newSQLCapture(t)
+			engine := newEngineWithDB(config.PGVectorConfig{}, db)
+			expectTableColumns(mock, "t1", chunkSearchColumns()...)
+			expectTableColumns(mock, "t1", chunkSearchColumns()...)
+			expectLexemeProbe(mock, "hello", `'hello':1`)
+			expectTx(mock, true)
+			mock.ExpectQuery(`to_bm25query`).WillReturnRows(
+				sqlmock.NewRows([]string{"id", "pagerank_fea", "_score", lexicalFlagField}).
+					AddRow("kw", 0, 0.5, true))
+			mock.ExpectCommit()
+			req := hybridRequest("0.5,0.5", 10, 10, 10)
+			req.MatchExprs[2].(*types.FusionExpr).FusionParams["weights"] = weights
+			if _, err := engine.Search(context.Background(), req); err != nil {
+				t.Fatal(err)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+			got := dump.String()
+			assertSQLHas(t, got, "to_bm25query")
+			assertSQLHas(t, got, "<@>")
+			assertSQLHas(t, got, "<=>")
+			assertSQLHas(t, got, "* 0.5 +")
+			assertSQLHas(t, got, "* 0.5)")
+			assertSQLLacks(t, got, "Inf", "NaN")
+		})
 	}
 }

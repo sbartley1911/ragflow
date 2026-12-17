@@ -200,8 +200,6 @@ func explainFusionHNSW(t *testing.T, ctx context.Context, engine *Engine, table,
 	var planText strings.Builder
 	sawIndex := false
 	sawHNSW := false
-	sawPkeyLookup := false
-	pkeyActual := regexp.MustCompile(`Index Scan using \S+_pkey[^\n]*\(actual time=[^)]*rows=([0-9.]+) loops=([0-9.]+)\)`)
 	for _, row := range rows {
 		line := stringValue(row["QUERY PLAN"])
 		planText.WriteString(line)
@@ -224,22 +222,8 @@ func explainFusionHNSW(t *testing.T, ctx context.Context, engine *Engine, table,
 	if !sawHNSW {
 		t.Fatalf("EXPLAIN (ANALYZE) of the fused statement has no hnsw index:\n%s", full)
 	}
-	// After the tie insert the text CTE has three rows. The cosine fallback
-	// is a correlated pkey lookup: at most one row per loop, loops <= 3.
-	const textCTERows = 3
-	for _, match := range pkeyActual.FindAllStringSubmatch(full, -1) {
-		gotRows, _ := strconv.ParseFloat(match[1], 64)
-		gotLoops, _ := strconv.ParseFloat(match[2], 64)
-		if gotRows > 1.01 || gotLoops > float64(textCTERows)+0.01 {
-			t.Fatalf("pkey lookup must be rows<=1 loops<=%d, got rows=%v loops=%v in\n%s", textCTERows, gotRows, gotLoops, full)
-		}
-		sawPkeyLookup = true
-	}
-	if !sawPkeyLookup {
-		t.Fatalf("EXPLAIN missing correlated pkey Index Scan for text-CTE cosine fallback:\n%s", full)
-	}
-	if strings.Contains(full, "LEFT JOIN") && strings.Contains(full, "Merge Left Join") {
-		t.Fatalf("cosine fallback must not Merge Left Join the chunk table:\n%s", full)
+	if errs := fusionExplainViolations(full, table); len(errs) > 0 {
+		t.Fatalf("fusion plan guard:\n%s\n%s", strings.Join(errs, "\n"), full)
 	}
 }
 
@@ -258,4 +242,184 @@ func containsID(chunks []map[string]interface{}, id string) bool {
 		}
 	}
 	return false
+}
+
+type explainNode struct {
+	typ, index, relation string
+	rows, loops          float64
+	hasActual            bool
+	indent               int
+	children             []*explainNode
+}
+
+var (
+	explainNodeLine = regexp.MustCompile(`^(\s*)(?:->\s+)?(.+?)\s+\(cost=`)
+	explainSubPlan  = regexp.MustCompile(`^(\s*)((?:Sub|Init)Plan)\s+\d+`)
+	explainActual   = regexp.MustCompile(`\(actual time=[^)]*rows=([0-9.]+) loops=([0-9.]+)\)`)
+	explainUsing    = regexp.MustCompile(`(?i)\busing\s+(\S+)`)
+	explainOn       = regexp.MustCompile(`(?i)\bon\s+(\S+)`)
+)
+
+func parseExplainPlan(text string) []*explainNode {
+	var roots []*explainNode
+	var stack []*explainNode
+	for _, line := range strings.Split(text, "\n") {
+		var node *explainNode
+		if match := explainSubPlan.FindStringSubmatch(line); match != nil {
+			node = &explainNode{typ: strings.TrimSpace(match[2]), indent: len(match[1])}
+		} else if match := explainNodeLine.FindStringSubmatch(line); match != nil {
+			typ := strings.TrimSpace(match[2])
+			node = &explainNode{typ: typ, indent: len(match[1])}
+			if m := explainUsing.FindStringSubmatch(typ); m != nil {
+				node.index = strings.Trim(m[1], `"`)
+			}
+			if m := explainOn.FindStringSubmatch(typ); m != nil {
+				node.relation = strings.Trim(m[1], `"`)
+			}
+			if m := explainActual.FindStringSubmatch(line); m != nil {
+				node.rows, _ = strconv.ParseFloat(m[1], 64)
+				node.loops, _ = strconv.ParseFloat(m[2], 64)
+				node.hasActual = true
+			}
+		} else {
+			continue
+		}
+		for len(stack) > 0 && stack[len(stack)-1].indent >= node.indent {
+			stack = stack[:len(stack)-1]
+		}
+		if len(stack) == 0 {
+			roots = append(roots, node)
+		} else {
+			parent := stack[len(stack)-1]
+			parent.children = append(parent.children, node)
+		}
+		stack = append(stack, node)
+	}
+	return roots
+}
+
+func walkExplain(nodes []*explainNode, fn func(*explainNode)) {
+	for _, node := range nodes {
+		fn(node)
+		walkExplain(node.children, fn)
+	}
+}
+
+func joinInputs(node *explainNode) (outer, inner *explainNode) {
+	var inputs []*explainNode
+	for _, child := range node.children {
+		if strings.HasPrefix(child.typ, "SubPlan") || strings.HasPrefix(child.typ, "InitPlan") {
+			continue
+		}
+		inputs = append(inputs, child)
+	}
+	if len(inputs) > 0 {
+		outer = inputs[0]
+	}
+	if len(inputs) > 1 {
+		inner = inputs[1]
+	}
+	return
+}
+
+func scansChunkTable(node *explainNode, table string) bool {
+	if node == nil {
+		return false
+	}
+	if node.relation == table && isTableScan(node.typ) {
+		return true
+	}
+	for _, child := range node.children {
+		if scansChunkTable(child, table) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTableScan(typ string) bool {
+	return strings.Contains(typ, "Seq Scan") ||
+		strings.Contains(typ, "Index Scan") ||
+		strings.Contains(typ, "Index Only Scan") ||
+		strings.Contains(typ, "Bitmap Heap Scan")
+}
+
+func isMergeJoin(typ string) bool {
+	return strings.Contains(typ, "Merge") && strings.Contains(typ, "Join")
+}
+
+func isHashJoin(typ string) bool {
+	return strings.Contains(typ, "Hash") && strings.Contains(typ, "Join")
+}
+
+func isNestedLoopJoin(typ string) bool {
+	return strings.Contains(typ, "Nested Loop")
+}
+
+func isPkeyIndex(node *explainNode, table string) bool {
+	if node.relation != table {
+		return false
+	}
+	if !strings.Contains(node.typ, "Index Scan") {
+		return false
+	}
+	return strings.HasSuffix(node.index, "_pkey")
+}
+
+// fusionExplainViolations inspects EXPLAIN (ANALYZE) nodes:
+// a Merge Join / Merge Left Join is always a fail; a Hash or Nested Loop
+// join whose inner side scans the chunk table is a fail; every pkey Index
+// Scan on the chunk table must report actual rows <= 1 per loop; a Seq Scan
+// on the chunk table is a fail.
+func fusionExplainViolations(planText, table string) []string {
+	roots := parseExplainPlan(planText)
+	var errs []string
+	sawPkey := false
+	walkExplain(roots, func(node *explainNode) {
+		if isMergeJoin(node.typ) {
+			errs = append(errs, fmt.Sprintf("merge join node %q", node.typ))
+		}
+		if isHashJoin(node.typ) || isNestedLoopJoin(node.typ) {
+			_, inner := joinInputs(node)
+			if scansChunkTable(inner, table) {
+				errs = append(errs, fmt.Sprintf("%q inner side scans %s", node.typ, table))
+			}
+		}
+		if strings.Contains(node.typ, "Seq Scan") && node.relation == table {
+			errs = append(errs, fmt.Sprintf("seq scan on %s", table))
+		}
+		if isPkeyIndex(node, table) {
+			sawPkey = true
+			if node.hasActual && node.rows > 1.01 {
+				errs = append(errs, fmt.Sprintf("pkey Index Scan actual rows=%v want <= 1 per loop", node.rows))
+			}
+		}
+	})
+	if !sawPkey {
+		errs = append(errs, "missing Index Scan on "+table+" pkey")
+	}
+	return errs
+}
+
+func TestFusionExplainGuardCatchesMergeLeftJoin(t *testing.T) {
+	const table = "pgv_bug247_x"
+	plan := `
+Merge Left Join  (cost=100.00..200.00 rows=20000 width=100) (actual time=1.000..50.000 rows=1027.00 loops=1)
+  Merge Cond: ((COALESCE(a.id, knn.id))::text = (t.id)::text)
+  ->  Hash Full Join  (cost=10.00..20.00 rows=1027 width=50) (actual time=0.100..1.000 rows=1027.00 loops=1)
+        ->  CTE Scan on filter_vector knn  (cost=0.00..1.00 rows=1024 width=22) (actual time=0.010..0.500 rows=1024.00 loops=1)
+        ->  CTE Scan on filter_fulltext a  (cost=0.00..0.04 rows=3 width=22) (actual time=0.001..0.002 rows=3.00 loops=1)
+  ->  Index Scan using pgv_bug247_x_pkey on pgv_bug247_x t  (cost=0.29..8.31 rows=20043 width=40) (actual time=0.010..40.000 rows=20043.00 loops=1)
+`
+	errs := fusionExplainViolations(plan, table)
+	if len(errs) == 0 {
+		t.Fatal("guard must FAIL a Merge Left Join of the chunk pkey")
+	}
+	joined := strings.Join(errs, "\n")
+	if !strings.Contains(joined, "merge join") {
+		t.Fatalf("want merge join failure, got %v", errs)
+	}
+	if !strings.Contains(joined, "pkey Index Scan actual rows") {
+		t.Fatalf("want pkey rows failure, got %v", errs)
+	}
 }

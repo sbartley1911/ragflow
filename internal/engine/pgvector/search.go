@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -79,14 +80,23 @@ func (e *Engine) Search(ctx context.Context, req *types.SearchRequest) (*types.S
 	types.LogSearchRequest("PGVector", req)
 	plan := parseSearchPlan(req.MatchExprs)
 	if plan.fusion != nil {
-		textW, _, ok := parseFusionWeights(plan.fusion)
-		weight := fusionVectorWeight(plan.fusion)
-		if weight <= 0 {
-			plan.dense, plan.fusion = nil, nil
-		} else if ok && textW == 0 {
-			// Drop the text leg only when the parsed text weight is exactly 0.
-			// "0.001,1" must keep BM25: the vector weight of 1 is not a drop.
-			plan.text, plan.fusion = nil, nil
+		textW, vectorW, ok := parseFusionWeights(plan.fusion)
+		if ok {
+			// Evaluate both gates before clearing anything. A malformed pair
+			// (ok=false) keeps both legs, matching fusionVectorWeight's 0.5
+			// fallback. Valid "0,0" / "0,-1" turn both off and take
+			// searchTable's default: searchFilterOnly (search.go:209-210).
+			textOn := plan.text != nil && textW > 0
+			vecOn := plan.dense != nil && vectorW > 0
+			if !textOn {
+				plan.text = nil
+			}
+			if !vecOn {
+				plan.dense = nil
+			}
+			if !textOn || !vecOn {
+				plan.fusion = nil
+			}
 		}
 	}
 
@@ -809,7 +819,8 @@ func denseSimilarity(dense *types.MatchDenseExpr) float64 {
 }
 
 // parseFusionWeights reads a "text,vector" pair. ok is true only when there
-// are exactly two tokens and both parse as floats.
+// are exactly two tokens and both parse as finite floats. NaN and ±Inf are
+// malformed so they never reach formatFloat or the SQL text.
 func parseFusionWeights(fusion *types.FusionExpr) (textW, vectorW float64, ok bool) {
 	if fusion == nil || fusion.FusionParams == nil {
 		return 0, 0, false
@@ -821,6 +832,9 @@ func parseFusionWeights(fusion *types.FusionExpr) (textW, vectorW float64, ok bo
 	textW, err1 := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
 	vectorW, err2 := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
 	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	if math.IsNaN(textW) || math.IsInf(textW, 0) || math.IsNaN(vectorW) || math.IsInf(vectorW, 0) {
 		return 0, 0, false
 	}
 	return textW, vectorW, true
