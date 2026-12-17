@@ -50,6 +50,23 @@ snapshot_captured_at() {
   sed -n 's/^captured_at=//p' "$1" | head -n1
 }
 
+snapshot_run_started_at() {
+  sed -n 's/^run_started_at=//p' "$1" | head -n1
+}
+
+# Parse a timestamp to epoch seconds. Do not rely on set -e: this helper is
+# used from require_fresh_snapshot, which run.sh calls on the left of ||, so
+# a failing `date` would otherwise leave an empty string and the -lt test
+# would error and fall through.
+parse_epoch() {
+  local stamp="$1" epoch rc=0
+  epoch=$(date -u -d "$stamp" +%s 2>/dev/null) || rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$epoch" ] || ! [[ "$epoch" =~ ^[0-9]+$ ]]; then
+    return 1
+  fi
+  printf '%s\n' "$epoch"
+}
+
 require_fresh_snapshot() {
   local file="$1" phase="$2" victim_ds="$3" started="$4"
   if [ ! -f "$file" ]; then
@@ -75,9 +92,25 @@ require_fresh_snapshot() {
     echo "$file missing captured_at" >&2
     return 1
   fi
+  local snap_started
+  snap_started=$(snapshot_run_started_at "$file")
+  if [ -z "$snap_started" ]; then
+    echo "$file has empty or missing run_started_at" >&2
+    return 1
+  fi
+  if [ "$snap_started" != "$started" ]; then
+    echo "$file run_started_at=$snap_started does not match this run $started" >&2
+    return 1
+  fi
   local captured_epoch started_epoch
-  captured_epoch=$(date -u -d "$captured" +%s)
-  started_epoch=$(date -u -d "$started" +%s)
+  if ! captured_epoch=$(parse_epoch "$captured"); then
+    echo "$file captured_at=$captured is not a parseable timestamp" >&2
+    return 1
+  fi
+  if ! started_epoch=$(parse_epoch "$started"); then
+    echo "run start $started is not a parseable timestamp" >&2
+    return 1
+  fi
   if [ "$captured_epoch" -lt "$started_epoch" ]; then
     echo "$file captured_at=$captured is before run start $started (stale)" >&2
     return 1
