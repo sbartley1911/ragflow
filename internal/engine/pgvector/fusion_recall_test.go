@@ -4,10 +4,9 @@ package pgvector
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
-	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -188,42 +187,137 @@ func explainFusionHNSW(t *testing.T, ctx context.Context, engine *Engine, table,
 		t.Fatal(err)
 	}
 	querySQL := engine.buildFusionSQL(table, "chunk", output, fulltextSQL, vectorSQL, vector, plan, 0, 30, args)
-	idxRows, err := engine.queryRows(ctx, `SELECT indexname, indexdef FROM pg_indexes WHERE tablename = $1 ORDER BY 1`, table)
+	cat, err := loadChunkIndexCatalog(ctx, engine, table)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("indexes on %s: %#v", table, idxRows)
-	rows, err := engine.queryRowsKNN(ctx, "EXPLAIN (ANALYZE, BUFFERS) "+querySQL, args.values...)
+	t.Logf("chunk index catalog on %s: pkey=%s legs=%v", table, cat.Pkey, cat.Legs)
+	if path := os.Getenv("BUG247_CATALOG_JSON"); path != "" {
+		b, err := json.MarshalIndent(cat, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, append(b, '\n'), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := engine.queryRowsKNN(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+querySQL, args.values...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var planText strings.Builder
+	if len(rows) == 0 {
+		t.Fatal("EXPLAIN FORMAT JSON returned no rows")
+	}
+	raw := strings.TrimSpace(stringValue(rows[0]["QUERY PLAN"]))
+	if raw == "" {
+		t.Fatalf("empty QUERY PLAN: %#v", rows[0])
+	}
+	if path := os.Getenv("BUG247_EXPLAIN_JSON"); path != "" {
+		pretty := json.RawMessage(raw)
+		b, err := json.MarshalIndent(pretty, "", "  ")
+		if err != nil {
+			b = []byte(raw)
+		}
+		if err := os.WriteFile(path, append(b, '\n'), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := parseExplainJSON([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
 	sawIndex := false
 	sawHNSW := false
-	for _, row := range rows {
-		line := stringValue(row["QUERY PLAN"])
-		planText.WriteString(line)
-		planText.WriteByte('\n')
-		if strings.Contains(line, "Index Scan") {
-			sawIndex = true
+	walkExplainJSON(root, func(n *explainPlanNode) {
+		if n.NodeType != "Index Scan" && n.NodeType != "Index Only Scan" {
+			return
 		}
-		// Postgres prints the index name, not "USING hnsw". The engine names
-		// the graph index <table>_q_N_vec_graph (schema.go ensureVectorColumnAndIndex).
-		lower := strings.ToLower(line)
-		if strings.Contains(lower, "hnsw") || (strings.Contains(line, "Index Scan") && strings.Contains(line, "_vec_graph")) {
+		sawIndex = true
+		if cat.isHNSW(n.IndexName) {
 			sawHNSW = true
 		}
-	}
-	full := planText.String()
-	t.Logf("fusion EXPLAIN:\n%s", full)
+	})
+	t.Logf("fusion EXPLAIN JSON root Node Type=%q", root.NodeType)
 	if !sawIndex {
-		t.Fatalf("EXPLAIN (ANALYZE) of the fused statement has no Index Scan (HNSW must stay eligible):\n%s", full)
+		t.Fatalf("EXPLAIN (ANALYZE, FORMAT JSON) of the fused statement has no Index Scan (HNSW must stay eligible):\n%s", raw)
 	}
 	if !sawHNSW {
-		t.Fatalf("EXPLAIN (ANALYZE) of the fused statement has no hnsw index:\n%s", full)
+		t.Fatalf("EXPLAIN (ANALYZE, FORMAT JSON) of the fused statement has no hnsw index:\n%s", raw)
 	}
-	if errs := fusionExplainViolations(full, table); len(errs) > 0 {
-		t.Fatalf("fusion plan guard:\n%s\n%s", strings.Join(errs, "\n"), full)
+	if errs := fusionExplainViolations(root, cat); len(errs) > 0 {
+		t.Fatalf("fusion plan guard:\n%s\n%s", strings.Join(errs, "\n"), raw)
+	}
+}
+
+func loadChunkIndexCatalog(ctx context.Context, engine *Engine, table string) (chunkIndexCatalog, error) {
+	const q = `
+SELECT i.relname AS index_name,
+       am.amname AS access_method,
+       idx.indisprimary AS is_primary,
+       EXISTS (
+         SELECT 1
+         FROM pg_attribute a
+         WHERE a.attrelid = t.oid
+           AND a.attnum = ANY (idx.indkey)
+           AND a.attname = 'content_ltks'
+       ) AS covers_content
+FROM pg_class t
+JOIN pg_namespace n ON n.oid = t.relnamespace
+JOIN pg_index idx ON idx.indrelid = t.oid
+JOIN pg_class i ON i.oid = idx.indexrelid
+JOIN pg_am am ON am.oid = i.relam
+WHERE t.relname = $1 AND n.nspname = current_schema()`
+	rows, err := engine.queryRows(ctx, q, table)
+	if err != nil {
+		return chunkIndexCatalog{}, err
+	}
+	cat := chunkIndexCatalog{Table: table, Legs: map[string]string{}}
+	contentAM := ""
+	type idxRow struct {
+		name, am         string
+		primary, content bool
+	}
+	parsed := make([]idxRow, 0, len(rows))
+	for _, row := range rows {
+		item := idxRow{
+			name:    stringValue(row["index_name"]),
+			am:      stringValue(row["access_method"]),
+			primary: boolValue(row["is_primary"]),
+			content: boolValue(row["covers_content"]),
+		}
+		parsed = append(parsed, item)
+		if item.primary {
+			cat.Pkey = item.name
+		}
+		if item.content && !item.primary && item.am != "btree" && item.am != "hnsw" {
+			contentAM = item.am
+		}
+	}
+	for _, item := range parsed {
+		if item.am == "hnsw" || (contentAM != "" && item.am == contentAM) {
+			cat.Legs[item.name] = item.am
+		}
+	}
+	if cat.Pkey == "" {
+		return cat, fmt.Errorf("no primary key on %s", table)
+	}
+	return cat, nil
+}
+
+func boolValue(value interface{}) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case string:
+		return v == "t" || v == "true" || v == "1"
+	case []byte:
+		return boolValue(string(v))
+	case int64:
+		return v != 0
+	case int:
+		return v != 0
+	default:
+		return false
 	}
 }
 
@@ -242,184 +336,4 @@ func containsID(chunks []map[string]interface{}, id string) bool {
 		}
 	}
 	return false
-}
-
-type explainNode struct {
-	typ, index, relation string
-	rows, loops          float64
-	hasActual            bool
-	indent               int
-	children             []*explainNode
-}
-
-var (
-	explainNodeLine = regexp.MustCompile(`^(\s*)(?:->\s+)?(.+?)\s+\(cost=`)
-	explainSubPlan  = regexp.MustCompile(`^(\s*)((?:Sub|Init)Plan)\s+\d+`)
-	explainActual   = regexp.MustCompile(`\(actual time=[^)]*rows=([0-9.]+) loops=([0-9.]+)\)`)
-	explainUsing    = regexp.MustCompile(`(?i)\busing\s+(\S+)`)
-	explainOn       = regexp.MustCompile(`(?i)\bon\s+(\S+)`)
-)
-
-func parseExplainPlan(text string) []*explainNode {
-	var roots []*explainNode
-	var stack []*explainNode
-	for _, line := range strings.Split(text, "\n") {
-		var node *explainNode
-		if match := explainSubPlan.FindStringSubmatch(line); match != nil {
-			node = &explainNode{typ: strings.TrimSpace(match[2]), indent: len(match[1])}
-		} else if match := explainNodeLine.FindStringSubmatch(line); match != nil {
-			typ := strings.TrimSpace(match[2])
-			node = &explainNode{typ: typ, indent: len(match[1])}
-			if m := explainUsing.FindStringSubmatch(typ); m != nil {
-				node.index = strings.Trim(m[1], `"`)
-			}
-			if m := explainOn.FindStringSubmatch(typ); m != nil {
-				node.relation = strings.Trim(m[1], `"`)
-			}
-			if m := explainActual.FindStringSubmatch(line); m != nil {
-				node.rows, _ = strconv.ParseFloat(m[1], 64)
-				node.loops, _ = strconv.ParseFloat(m[2], 64)
-				node.hasActual = true
-			}
-		} else {
-			continue
-		}
-		for len(stack) > 0 && stack[len(stack)-1].indent >= node.indent {
-			stack = stack[:len(stack)-1]
-		}
-		if len(stack) == 0 {
-			roots = append(roots, node)
-		} else {
-			parent := stack[len(stack)-1]
-			parent.children = append(parent.children, node)
-		}
-		stack = append(stack, node)
-	}
-	return roots
-}
-
-func walkExplain(nodes []*explainNode, fn func(*explainNode)) {
-	for _, node := range nodes {
-		fn(node)
-		walkExplain(node.children, fn)
-	}
-}
-
-func joinInputs(node *explainNode) (outer, inner *explainNode) {
-	var inputs []*explainNode
-	for _, child := range node.children {
-		if strings.HasPrefix(child.typ, "SubPlan") || strings.HasPrefix(child.typ, "InitPlan") {
-			continue
-		}
-		inputs = append(inputs, child)
-	}
-	if len(inputs) > 0 {
-		outer = inputs[0]
-	}
-	if len(inputs) > 1 {
-		inner = inputs[1]
-	}
-	return
-}
-
-func scansChunkTable(node *explainNode, table string) bool {
-	if node == nil {
-		return false
-	}
-	if node.relation == table && isTableScan(node.typ) {
-		return true
-	}
-	for _, child := range node.children {
-		if scansChunkTable(child, table) {
-			return true
-		}
-	}
-	return false
-}
-
-func isTableScan(typ string) bool {
-	return strings.Contains(typ, "Seq Scan") ||
-		strings.Contains(typ, "Index Scan") ||
-		strings.Contains(typ, "Index Only Scan") ||
-		strings.Contains(typ, "Bitmap Heap Scan")
-}
-
-func isMergeJoin(typ string) bool {
-	return strings.Contains(typ, "Merge") && strings.Contains(typ, "Join")
-}
-
-func isHashJoin(typ string) bool {
-	return strings.Contains(typ, "Hash") && strings.Contains(typ, "Join")
-}
-
-func isNestedLoopJoin(typ string) bool {
-	return strings.Contains(typ, "Nested Loop")
-}
-
-func isPkeyIndex(node *explainNode, table string) bool {
-	if node.relation != table {
-		return false
-	}
-	if !strings.Contains(node.typ, "Index Scan") {
-		return false
-	}
-	return strings.HasSuffix(node.index, "_pkey")
-}
-
-// fusionExplainViolations inspects EXPLAIN (ANALYZE) nodes:
-// a Merge Join / Merge Left Join is always a fail; a Hash or Nested Loop
-// join whose inner side scans the chunk table is a fail; every pkey Index
-// Scan on the chunk table must report actual rows <= 1 per loop; a Seq Scan
-// on the chunk table is a fail.
-func fusionExplainViolations(planText, table string) []string {
-	roots := parseExplainPlan(planText)
-	var errs []string
-	sawPkey := false
-	walkExplain(roots, func(node *explainNode) {
-		if isMergeJoin(node.typ) {
-			errs = append(errs, fmt.Sprintf("merge join node %q", node.typ))
-		}
-		if isHashJoin(node.typ) || isNestedLoopJoin(node.typ) {
-			_, inner := joinInputs(node)
-			if scansChunkTable(inner, table) {
-				errs = append(errs, fmt.Sprintf("%q inner side scans %s", node.typ, table))
-			}
-		}
-		if strings.Contains(node.typ, "Seq Scan") && node.relation == table {
-			errs = append(errs, fmt.Sprintf("seq scan on %s", table))
-		}
-		if isPkeyIndex(node, table) {
-			sawPkey = true
-			if node.hasActual && node.rows > 1.01 {
-				errs = append(errs, fmt.Sprintf("pkey Index Scan actual rows=%v want <= 1 per loop", node.rows))
-			}
-		}
-	})
-	if !sawPkey {
-		errs = append(errs, "missing Index Scan on "+table+" pkey")
-	}
-	return errs
-}
-
-func TestFusionExplainGuardCatchesMergeLeftJoin(t *testing.T) {
-	const table = "pgv_bug247_x"
-	plan := `
-Merge Left Join  (cost=100.00..200.00 rows=20000 width=100) (actual time=1.000..50.000 rows=1027.00 loops=1)
-  Merge Cond: ((COALESCE(a.id, knn.id))::text = (t.id)::text)
-  ->  Hash Full Join  (cost=10.00..20.00 rows=1027 width=50) (actual time=0.100..1.000 rows=1027.00 loops=1)
-        ->  CTE Scan on filter_vector knn  (cost=0.00..1.00 rows=1024 width=22) (actual time=0.010..0.500 rows=1024.00 loops=1)
-        ->  CTE Scan on filter_fulltext a  (cost=0.00..0.04 rows=3 width=22) (actual time=0.001..0.002 rows=3.00 loops=1)
-  ->  Index Scan using pgv_bug247_x_pkey on pgv_bug247_x t  (cost=0.29..8.31 rows=20043 width=40) (actual time=0.010..40.000 rows=20043.00 loops=1)
-`
-	errs := fusionExplainViolations(plan, table)
-	if len(errs) == 0 {
-		t.Fatal("guard must FAIL a Merge Left Join of the chunk pkey")
-	}
-	joined := strings.Join(errs, "\n")
-	if !strings.Contains(joined, "merge join") {
-		t.Fatalf("want merge join failure, got %v", errs)
-	}
-	if !strings.Contains(joined, "pkey Index Scan actual rows") {
-		t.Fatalf("want pkey rows failure, got %v", errs)
-	}
 }

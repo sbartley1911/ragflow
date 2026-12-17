@@ -1,0 +1,8 @@
+{
+  "table": "chunk",
+  "pkey": "chunk_pkey",
+  "legs": {
+    "chunk_q_3_vec_graph": "hnsw",
+    "chunk_content_ltks_bm25": "bm25"
+  }
+}
