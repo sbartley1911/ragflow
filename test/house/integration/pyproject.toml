@@ -1,0 +1,13 @@
+# Packaging: https://packaging.python.org/en/latest/specifications/pyproject-toml/
+# PEP 8: https://peps.python.org/pep-0008/
+[project]
+name = "ragflow-house-integration"
+version = "0.1.0"
+description = "RSI-230 sandbox integration test: ingest, hybrid search, rerank"
+requires-python = ">=3.11"
+dependencies = ["pytest==8.4.2"]
+
+[tool.pytest.ini_options]
+testpaths = ["."]
+addopts = "-ra --tb=short"
+python_files = ["test_*.py"]
