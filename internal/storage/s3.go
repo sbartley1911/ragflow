@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"ragflow/internal/common"
 	"ragflow/internal/server/config"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -83,16 +84,41 @@ func (s *S3Storage) connect(ctx context.Context) error {
 		return fmt.Errorf("failed to load AWS config: %w", err)
 	}
 
-	// Create S3 client with custom endpoint if provided
-	clientOpts := []func(*s3.Options){}
-	if s.config.EndpointURL != "" {
-		clientOpts = append(clientOpts, func(o *s3.Options) {
-			o.BaseEndpoint = aws.String(s.config.EndpointURL)
-		})
+	pathStyle, err := usePathStyleFromAddressing(s.config.AddressingStyle)
+	if err != nil {
+		return err
 	}
 
-	s.client = s3.NewFromConfig(cfg, clientOpts...)
+	// Create S3 client with custom endpoint if provided. Addressing style is
+	// applied in this same Options function so every client connect() builds
+	// (including reconnect) honours addressing_style.
+	s.client = s3.NewFromConfig(cfg, func(o *s3.Options) {
+		if s.config.EndpointURL != "" {
+			o.BaseEndpoint = aws.String(s.config.EndpointURL)
+		}
+		if pathStyle != nil {
+			o.UsePathStyle = *pathStyle
+		}
+	})
 	return nil
+}
+
+// usePathStyleFromAddressing maps config addressing_style to s3.Options.UsePathStyle.
+// "path" → true; "virtual" → false; "" or "auto" → leave unset (SDK default);
+// any other value is an error. Comparison is case-insensitive after trim.
+func usePathStyleFromAddressing(style string) (*bool, error) {
+	switch strings.ToLower(strings.TrimSpace(style)) {
+	case "path":
+		v := true
+		return &v, nil
+	case "virtual":
+		v := false
+		return &v, nil
+	case "", "auto":
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("addressing_style %q is invalid; allowed values are path, virtual, auto, or empty", style)
+	}
 }
 
 func (s *S3Storage) reconnect(ctx context.Context) {
