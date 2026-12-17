@@ -1,0 +1,92 @@
+# RSI-230 Docker services (RSI-219 replica + RAGFlow + stubs).
+# Credentials come from the generated env file; none are committed.
+name: rsi230
+services:
+  embed:
+    image: python:3.12-slim
+    container_name: rsi230-embed
+    working_dir: /app
+    command: ["python", "/app/embedding_server.py"]
+    volumes:
+      - ../stubs/embedding_server.py:/app/embedding_server.py:ro
+    environment:
+      STUB_BIND: "0.0.0.0"
+      STUB_PORT: "8080"
+    ports:
+      - "18080:8080"
+    networks: [rsi230]
+
+  rerank:
+    image: python:3.12-slim
+    container_name: rsi230-rerank
+    working_dir: /app
+    command: ["python", "/app/rerank_server.py"]
+    volumes:
+      - ../stubs/rerank_server.py:/app/rerank_server.py:ro
+      - ${STUB_LOG_DIR:-/tmp/rsi230-stub}:/var/log/rsi230
+    environment:
+      STUB_BIND: "0.0.0.0"
+      STUB_PORT: "8081"
+      STUB_CALL_LOG: /var/log/rsi230/rerank-calls.jsonl
+    ports:
+      - "18081:8081"
+    networks: [rsi230]
+
+  kvrocks:
+    image: apache/kvrocks:2.16.0@sha256:9e632c317c83c80d92f1c9d22ac6aa9f64d149e1f04ff2af5f15a5768a01c4b7
+    container_name: rsi230-kvrocks
+    user: "0:0"
+    entrypoint: ["/bin/sh", "/etc/kvrocks/entrypoint.sh"]
+    env_file: ${STACK_ENV_FILE}
+    volumes:
+      - ./kvrocks-entrypoint.sh:/etc/kvrocks/entrypoint.sh:ro
+      - kvrocks_data:/var/lib/kvrocks
+    networks: [rsi230]
+
+  nats:
+    image: nats:2.14.2@sha256:bbfbb6c4cdaeb8a2e3ca57d3de30463a66a6c5181f324f3b680bcf858833d377
+    container_name: rsi230-nats
+    command: ["-js", "-sd", "/data", "--http_port", "8222"]
+    volumes:
+      - nats_data:/data
+    networks: [rsi230]
+
+  ragflow:
+    image: house-ragflow:34125dfa-sbx
+    container_name: rsi230-ragflow
+    command:
+      - --enable-adminserver
+      - --init-superuser
+    depends_on:
+      - kvrocks
+      - nats
+      - embed
+      - rerank
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file: ${STACK_ENV_FILE}
+    environment:
+      DB_TYPE: postgres
+      DOC_ENGINE: pgvector
+      KVROCKS_HOST: kvrocks
+      KVROCKS_PORT: "6379"
+      NATS_HOST: nats
+      NATS_PORT: "4222"
+    volumes:
+      - ./service_conf.yaml.template:/ragflow/conf/service_conf.yaml.template:ro
+      - ragflow_logs:/ragflow/logs
+    ports:
+      - "19380:9380"
+      - "19381:9381"
+      - "180:80"
+    networks: [rsi230]
+    mem_limit: 12g
+
+networks:
+  rsi230:
+    name: rsi230
+
+volumes:
+  kvrocks_data:
+  nats_data:
+  ragflow_logs:
