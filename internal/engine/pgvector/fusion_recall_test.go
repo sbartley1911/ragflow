@@ -242,6 +242,158 @@ func TestFusionPagerankOrderAndAdjacentPages(t *testing.T) {
 	}
 }
 
+func TestFusionCollationTieBreakUsesByteOrder(t *testing.T) {
+	engine, ctx, cleanup := replicaEngine(t)
+	defer cleanup()
+
+	table := "pgv_bug247_collate_" + fmt.Sprintf("%d", time.Now().UnixNano())
+	defer engine.DropChunkStore(ctx, table, "")
+	if err := engine.CreateChunkStore(ctx, table, "kb1", 3, "naive"); err != nil {
+		t.Fatal(err)
+	}
+
+	var coll string
+	if err := engine.db.QueryRowContext(ctx, `SELECT collname FROM pg_collation WHERE collname = 'und-x-icu'`).Scan(&coll); err != nil {
+		if err := engine.db.QueryRowContext(ctx, `SELECT collname FROM pg_collation WHERE collname IN ('en_US.utf8', 'en_US.UTF-8') ORDER BY collname LIMIT 1`).Scan(&coll); err != nil {
+			t.Fatalf("no und-x-icu or en_US.utf8 collation: %v", err)
+		}
+	}
+	if _, err := engine.db.ExecContext(ctx, fmt.Sprintf(
+		`ALTER TABLE %s ALTER COLUMN id TYPE varchar(256) COLLATE %s`,
+		quoteIdent(table), quoteIdent(coll))); err != nil {
+		t.Fatal(err)
+	}
+	var gotColl string
+	if err := engine.db.QueryRowContext(ctx, `
+SELECT c.collname
+FROM pg_attribute a
+JOIN pg_class t ON t.oid = a.attrelid
+JOIN pg_namespace n ON n.oid = t.relnamespace
+JOIN pg_collation c ON c.oid = a.attcollation
+WHERE n.nspname = current_schema() AND t.relname = $1 AND a.attname = 'id'`, table).Scan(&gotColl); err != nil {
+		t.Fatal(err)
+	}
+	if gotColl != coll {
+		t.Fatalf("id collname = %q, want %q", gotColl, coll)
+	}
+	t.Logf("id column collation collname=%s", gotColl)
+
+	const keyword = "quizzleword"
+	if _, err := engine.InsertChunks(ctx, []map[string]interface{}{
+		{
+			"id": "a-tie", "kb_id": "kb1", "doc_id": "doc-t",
+			"content_ltks": keyword + " same tokens",
+			"q_3_vec":      []float64{0, 1, 0},
+			"pagerank_fea": 0.0,
+		},
+		{
+			"id": "B-tie", "kb_id": "kb1", "doc_id": "doc-t",
+			"content_ltks": keyword + " same tokens",
+			"q_3_vec":      []float64{0, 1, 0},
+			"pagerank_fea": 0.0,
+		},
+	}, table, "kb1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.db.ExecContext(ctx, fmt.Sprintf("ANALYZE %s", quoteIdent(table))); err != nil {
+		t.Fatal(err)
+	}
+
+	ling := queryIDs(t, ctx, engine, fmt.Sprintf(`SELECT id FROM %s ORDER BY id ASC`, quoteIdent(table)))
+	bytewise := queryIDs(t, ctx, engine, fmt.Sprintf(`SELECT id FROM %s ORDER BY id COLLATE "C" ASC`, quoteIdent(table)))
+	t.Logf("linguistic ORDER BY id = %v; COLLATE C = %v", ling, bytewise)
+	if len(ling) != 2 || len(bytewise) != 2 {
+		t.Fatalf("want two rows, linguistic=%v COLLATE C=%v", ling, bytewise)
+	}
+	if ling[0] != "a-tie" || ling[1] != "B-tie" {
+		t.Fatalf("linguistic order = %v, want a-tie then B-tie", ling)
+	}
+	if bytewise[0] != "B-tie" || bytewise[1] != "a-tie" {
+		t.Fatalf("byte order = %v, want B-tie then a-tie", bytewise)
+	}
+
+	page0, err := engine.Search(ctx, fusionRequest(table, keyword, []float64{1, 0, 0}, "0.001,1", 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page0.Chunks) != 1 || stringValue(page0.Chunks[0]["id"]) != "B-tie" {
+		t.Fatalf("limit 1 offset 0 must return B-tie (byte order), got %v", idsOf(page0.Chunks))
+	}
+	page1, err := engine.Search(ctx, fusionRequest(table, keyword, []float64{1, 0, 0}, "0.001,1", 1, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page1.Chunks) != 1 || stringValue(page1.Chunks[0]["id"]) != "a-tie" {
+		t.Fatalf("limit 1 offset 1 must return a-tie (byte order), got %v", idsOf(page1.Chunks))
+	}
+
+	both, err := engine.Search(ctx, fusionRequest(table, keyword, []float64{1, 0, 0}, "0.001,1", 0, 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := idsOf(both.Chunks)
+	if len(got) != 2 || got[0] != "B-tie" || got[1] != "a-tie" {
+		t.Fatalf("Search order = %v, want B-tie, a-tie", got)
+	}
+	sqlIDs := fusionSQLIDs(t, ctx, engine, table, keyword, []float64{1, 0, 0}, 0, 2)
+	if len(sqlIDs) != 2 || sqlIDs[0] != got[0] || sqlIDs[1] != got[1] {
+		t.Fatalf("Go order %v != SQL order %v", got, sqlIDs)
+	}
+}
+
+func queryIDs(t *testing.T, ctx context.Context, engine *Engine, sql string) []string {
+	t.Helper()
+	rows, err := engine.queryRows(ctx, sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return idsOf(rows)
+}
+
+func fusionSQLIDs(t *testing.T, ctx context.Context, engine *Engine, table, keyword string, query []float64, offset, limit int) []string {
+	t.Helper()
+	columns, err := engine.listTableColumns(ctx, table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := searchPlan{
+		text: &types.MatchTextExpr{Fields: []string{"content_ltks"}, MatchingText: keyword, TopN: 100},
+		dense: &types.MatchDenseExpr{
+			VectorColumnName:  "q_3_vec",
+			EmbeddingData:     query,
+			EmbeddingDataType: "float",
+			TopN:              1024,
+			ExtraOptions:      map[string]interface{}{"similarity": 0.0},
+		},
+		fusion: &types.FusionExpr{Method: "weighted_sum", TopN: 1024,
+			FusionParams: map[string]interface{}{"weights": "0.001,1"}},
+	}
+	filterSQL, filterArgs, err := buildFilter(map[string]interface{}{"kb_id": []string{"kb1"}}, "chunk", columns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vector, err := encodeVector(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := &sqlArgs{}
+	output := []string{"id", "pagerank_fea"}
+	fulltextSQL, err := engine.fullTextCTE(ctx, table, "chunk", output, filterSQL, filterArgs, plan.text, fullTextLimit(plan, limit), args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vectorSQL, err := engine.vectorCTE(table, output, filterSQL, filterArgs, plan.dense, 1024, 0, vector, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	querySQL := engine.buildFusionSQL(table, "chunk", output, fulltextSQL, vectorSQL, vector, plan, offset, limit, args)
+	rows, err := engine.queryRowsKNN(ctx, querySQL, args.values...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return idsOf(rows)
+}
+
 func explainFusionHNSW(t *testing.T, ctx context.Context, engine *Engine, table, keyword string, query []float64) {
 	t.Helper()
 	columns, err := engine.listTableColumns(ctx, table)

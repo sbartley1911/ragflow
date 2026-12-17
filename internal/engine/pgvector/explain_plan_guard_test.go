@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -133,17 +132,280 @@ func fusionExplainViolations(root *explainPlanNode, cat chunkIndexCatalog) []str
 	return errs
 }
 
-// pkeyPointLookupCond reports whether Index Cond is an equality of the pkey
-// column to the outer filter_fulltext alias a.<pk>, allowing quoting,
-// parentheses, and PostgreSQL casts.
+// pkeyPointLookupCond reports whether Index Cond is exactly pk = a.pk after
+// stripping balanced outer parentheses. LHS is the pk column, optionally
+// quoted and optionally qualified by the inner alias t. The operator is
+// "=". RHS is exactly a.<pk>, optionally quoted, with no function, cast,
+// operator or concatenation left after reducing PostgreSQL's emitted
+// wrapping parens and ::type casts on a bare column reference. Nothing
+// else may appear.
 func pkeyPointLookupCond(indexCond, pk string) bool {
 	if indexCond == "" || pk == "" {
 		return false
 	}
-	quoted := regexp.QuoteMeta(pk)
-	ident := `(?:"` + quoted + `"|` + quoted + `)`
-	re := regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_])\(*\s*` + ident + `(?:\s*\)\s*::\s*\w+)?\s*=\s*\(*\s*a\.` + ident + `(?:[^A-Za-z0-9_]|$)`)
-	return re.MatchString(indexCond)
+	lhs, rhs, ok := splitTopLevelEquals(stripBalancedOuterParens(indexCond))
+	if !ok {
+		return false
+	}
+	return identIsInnerPK(stripOperand(lhs), pk) && identIsOuterPK(stripOperand(rhs), pk)
+}
+
+func stripBalancedOuterParens(s string) string {
+	s = strings.TrimSpace(s)
+	for {
+		if len(s) < 2 || s[0] != '(' || s[len(s)-1] != ')' || !parensWrapWhole(s) {
+			return s
+		}
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+}
+
+func parensWrapWhole(s string) bool {
+	depth := 0
+	inQuote := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inQuote {
+			if c == '"' {
+				if i+1 < len(s) && s[i+1] == '"' {
+					i++
+					continue
+				}
+				inQuote = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inQuote = true
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth < 0 {
+				return false
+			}
+			if depth == 0 && i != len(s)-1 {
+				return false
+			}
+		}
+	}
+	return depth == 0
+}
+
+func splitTopLevelEquals(s string) (lhs, rhs string, ok bool) {
+	s = strings.TrimSpace(s)
+	eq := -1
+	depth := 0
+	inQuote := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inQuote {
+			if c == '"' {
+				if i+1 < len(s) && s[i+1] == '"' {
+					i++
+					continue
+				}
+				inQuote = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inQuote = true
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth < 0 {
+				return "", "", false
+			}
+		case '=':
+			if depth != 0 {
+				continue
+			}
+			if i > 0 && (s[i-1] == '<' || s[i-1] == '>' || s[i-1] == '!') {
+				continue
+			}
+			if eq >= 0 {
+				return "", "", false
+			}
+			eq = i
+		}
+	}
+	if eq < 0 || depth != 0 {
+		return "", "", false
+	}
+	lhs = strings.TrimSpace(s[:eq])
+	rhs = strings.TrimSpace(s[eq+1:])
+	if lhs == "" || rhs == "" {
+		return "", "", false
+	}
+	return lhs, rhs, true
+}
+
+// stripOperand peels wrapping parentheses and a trailing ::type cast from a
+// single operand so PostgreSQL's emitted `(id)::text` reduces to `id`. A
+// function, concatenation, or extra operator survives and fails ident match.
+func stripOperand(s string) string {
+	for {
+		next := stripBalancedOuterParens(s)
+		trimmed := strings.TrimSpace(next)
+		cast := strings.LastIndex(trimmed, "::")
+		if cast > 0 && identToken(trimmed[cast+2:]) {
+			next = strings.TrimSpace(trimmed[:cast])
+		}
+		if next == s {
+			return next
+		}
+		s = next
+	}
+}
+
+func identToken(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_' {
+			continue
+		}
+		if i > 0 && c >= '0' && c <= '9' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func identIsInnerPK(expr, pk string) bool {
+	qual, name, ok := splitQualifiedIdent(expr)
+	if !ok || !sqlIdentEqual(name, pk) {
+		return false
+	}
+	// Unqualified, or qualified by the inner subquery alias t.
+	return qual == "" || sqlIdentEqual(qual, "t")
+}
+
+func identIsOuterPK(expr, pk string) bool {
+	qual, name, ok := splitQualifiedIdent(expr)
+	if !ok || !sqlIdentEqual(name, pk) {
+		return false
+	}
+	return sqlIdentEqual(qual, "a")
+}
+
+func splitQualifiedIdent(s string) (qual, name string, ok bool) {
+	s = strings.TrimSpace(s)
+	parts, ok := splitTopLevelDot(s)
+	if !ok {
+		return "", "", false
+	}
+	switch len(parts) {
+	case 1:
+		if !sqlIdent(parts[0]) {
+			return "", "", false
+		}
+		return "", parts[0], true
+	case 2:
+		if !sqlIdent(parts[0]) || !sqlIdent(parts[1]) {
+			return "", "", false
+		}
+		return parts[0], parts[1], true
+	default:
+		return "", "", false
+	}
+}
+
+func splitTopLevelDot(s string) ([]string, bool) {
+	var parts []string
+	start := 0
+	inQuote := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inQuote {
+			if c == '"' {
+				if i+1 < len(s) && s[i+1] == '"' {
+					i++
+					continue
+				}
+				inQuote = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inQuote = true
+		case '.':
+			parts = append(parts, strings.TrimSpace(s[start:i]))
+			start = i + 1
+		case '(', ')', ' ', '\t', '|', '+', '-', '*', '/', '<', '>', '=', '!':
+			return nil, false
+		}
+	}
+	if inQuote {
+		return nil, false
+	}
+	parts = append(parts, strings.TrimSpace(s[start:]))
+	return parts, true
+}
+
+func sqlIdent(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	if s[0] == '"' {
+		if len(s) < 2 || s[len(s)-1] != '"' {
+			return false
+		}
+		inner := s[1 : len(s)-1]
+		if inner == "" {
+			return false
+		}
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '"' {
+				if i+1 >= len(inner) || inner[i+1] != '"' {
+					return false
+				}
+				i++
+			}
+		}
+		return true
+	}
+	return identToken(s)
+}
+
+func sqlIdentEqual(expr, want string) bool {
+	got, ok := unquoteSQLIdent(expr)
+	if !ok {
+		return false
+	}
+	wantVal, ok := unquoteSQLIdent(want)
+	if !ok {
+		return false
+	}
+	if expr[0] != '"' {
+		got = strings.ToLower(got)
+	}
+	if want[0] != '"' {
+		wantVal = strings.ToLower(wantVal)
+	}
+	return got == wantVal
+}
+
+func unquoteSQLIdent(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	if !sqlIdent(s) {
+		return "", false
+	}
+	if s[0] != '"' {
+		return s, true
+	}
+	inner := s[1 : len(s)-1]
+	return strings.ReplaceAll(inner, `""`, `"`), true
 }
 
 func testdataFile(t *testing.T, name string) []byte {
@@ -335,13 +597,41 @@ func TestPkeyPointLookupCond(t *testing.T) {
 		{`("id" = a."id")`, true},
 		{`(id = a.id)`, true},
 		{`(id)::text = a.id`, true},
+		{`(t.id = a.id)`, true},
+		{`(t."id" = a."id")`, true},
 		{`((id)::text = 'keyword'::text)`, false},
 		{`(id = 'x')`, false},
 		{``, false},
 		{`(kb_id = a.kb_id)`, false},
+		{`(id = (a.id || 'x'::text))`, false},
+		{`(lower(id) = a.id)`, false},
+		{`(id = a.id2)`, false},
+		{`(id = a.id) AND (true)`, false},
+		{`((id)::text = (a.id)::text) AND (kb_id = 'x'::text)`, false},
 	} {
 		if got := pkeyPointLookupCond(tc.cond, "id"); got != tc.ok {
 			t.Fatalf("pkeyPointLookupCond(%q) = %v, want %v", tc.cond, got, tc.ok)
+		}
+	}
+}
+
+func TestExplainGuardPkeyIndexCondModifiedFails(t *testing.T) {
+	for _, file := range []string{
+		"pkey_index_cond_concat.json",
+		"pkey_index_cond_lower.json",
+		"pkey_index_cond_id2.json",
+		"pkey_index_cond_and.json",
+	} {
+		errs := fusionExplainViolations(loadPlanFixture(t, file), syntheticCatalog(t))
+		if len(errs) == 0 {
+			t.Fatalf("%s: guard must FAIL a modified pkey Index Cond", file)
+		}
+		joined := strings.Join(errs, "\n")
+		if !strings.Contains(joined, "(e)") {
+			t.Fatalf("%s: want violation (e) Index Cond, got %v", file, errs)
+		}
+		if strings.Contains(joined, "(c)") {
+			t.Fatalf("%s: rows=1 must not trip (c), got %v", file, errs)
 		}
 	}
 }

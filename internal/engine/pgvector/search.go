@@ -510,7 +510,7 @@ func (e *Engine) searchFusion(ctx context.Context, tableName, kind string, outpu
 	return chunks, int64(len(chunks)), nil
 }
 
-const lexicalFlagField = "_lexical"
+const lexicalFlagField = "pgvector.lexical"
 
 // buildFusionSQL is the hybrid SELECT: independent BM25 and KNN CTEs, a
 // FULL OUTER JOIN on id, and a point lookup on the chunk table for the
@@ -554,7 +554,7 @@ func (e *Engine) buildFusionSQL(tableName, kind string, output []string, fulltex
 	// ORDER BY must use the fused projection, not a._score/b._score: a bare
 	// `_score` in an expression is ambiguous across the FULL OUTER JOIN.
 	return fmt.Sprintf(
-		"WITH filter_fulltext AS (%s), filter_vector AS (%s) SELECT * FROM (SELECT %s FROM filter_fulltext a FULL OUTER JOIN filter_vector b ON a.%s = b.%s) AS fused ORDER BY %s DESC, (_score + %s) DESC, %s ASC LIMIT %d OFFSET %d",
+		"WITH filter_fulltext AS (%s), filter_vector AS (%s) SELECT * FROM (SELECT %s FROM filter_fulltext a FULL OUTER JOIN filter_vector b ON a.%s = b.%s) AS fused ORDER BY %s DESC, (_score + %s) DESC, %s COLLATE \"C\" ASC LIMIT %d OFFSET %d",
 		fulltextSQL, vectorSQL, strings.Join(projection, ", "),
 		idColumn, idColumn,
 		quoteIdent(lexicalFlagField), rankTerm, idColumn,

@@ -236,7 +236,7 @@ func TestSearchKeepsBM25LegUnderTinyTextWeight(t *testing.T) {
 		t.Fatalf("lexical match should lead the page, got %v", ids)
 	}
 	if _, ok := result.Chunks[0][lexicalFlagField]; ok {
-		t.Fatal("_lexical leaked to the caller")
+		t.Fatal("pgvector.lexical leaked to the caller")
 	}
 }
 
@@ -304,8 +304,8 @@ func TestSearchFusionSQLShapeUnderTinyWeight(t *testing.T) {
 		`NULLIF(1 - (t."q_3_vec" <=>`,
 		`'NaN'::float8) FROM "t1" t WHERE t."id" = a."id")`,
 		`CASE WHEN a."id" IS NOT NULL THEN`,
-		`(a._score IS NOT NULL AND a._score > 0) AS "_lexical"`,
-		`) AS fused ORDER BY "_lexical" DESC, (_score + COALESCE("pagerank_fea", 0)) DESC, "id" ASC`,
+		`(a._score IS NOT NULL AND a._score > 0) AS "pgvector.lexical"`,
+		`) AS fused ORDER BY "pgvector.lexical" DESC, (_score + COALESCE("pagerank_fea", 0)) DESC, "id" COLLATE "C" ASC`,
 		"LIMIT 30 OFFSET 0",
 		"* 0 +", // textWeight = 1-1 = 0
 		"* 1)",  // vectorWeight = 1
@@ -623,4 +623,143 @@ func TestSearchNonFiniteWeightsAreMalformed(t *testing.T) {
 			}
 		})
 	}
+}
+
+func chunkSearchColumnsWithLexical() []string {
+	return append(chunkSearchColumns(), "_lexical")
+}
+
+func fusedProjectionAndOrder(sql string) (proj, order string) {
+	const mark = `) AS fused ORDER BY `
+	idx := strings.Index(sql, mark)
+	if idx < 0 {
+		return sql, ""
+	}
+	return sql[:idx], sql[idx+len(") AS fused "):]
+}
+
+func TestSearchHybridKeepsUserLexicalColumn(t *testing.T) {
+	db, mock, dump := newSQLCapture(t)
+	engine := newEngineWithDB(config.PGVectorConfig{}, db)
+	cols := chunkSearchColumnsWithLexical()
+	expectTableColumns(mock, "t1", cols...)
+	expectTableColumns(mock, "t1", cols...)
+	expectLexemeProbe(mock, "hello", `'hello':1`)
+	expectTx(mock, true)
+	mock.ExpectQuery(`to_bm25query`).WillReturnRows(
+		sqlmock.NewRows([]string{"id", "_lexical", "pagerank_fea", "_score", lexicalFlagField}).
+			AddRow("kw", "keep-me", 0, 0, true))
+	mock.ExpectCommit()
+	req := hybridRequest("0.001,1", 2, 10, 10)
+	req.SelectFields = []string{"id", "_lexical"}
+	result, err := engine.Search(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+	got := dump.String()
+	proj, order := fusedProjectionAndOrder(got)
+	if strings.Count(proj, `AS "_lexical"`) != 1 {
+		t.Fatalf("want one user-field projection AS %q, got SQL:\n%s", "_lexical", got)
+	}
+	if strings.Count(proj, `AS "pgvector.lexical"`) != 1 {
+		t.Fatalf("want one marker projection, got SQL:\n%s", got)
+	}
+	if strings.Contains(order, `ORDER BY "_lexical"`) {
+		t.Fatalf("ORDER BY must not use the user field %q:\n%s", "_lexical", got)
+	}
+	if !strings.Contains(order, `ORDER BY "pgvector.lexical" DESC`) {
+		t.Fatalf("ORDER BY missing marker:\n%s", got)
+	}
+	if len(result.Chunks) != 1 {
+		t.Fatalf("chunks = %#v", result.Chunks)
+	}
+	if stringValue(result.Chunks[0]["_lexical"]) != "keep-me" {
+		t.Fatalf("user _lexical = %#v, want keep-me", result.Chunks[0]["_lexical"])
+	}
+	if _, ok := result.Chunks[0][lexicalFlagField]; ok {
+		t.Fatal("pgvector.lexical leaked to the caller")
+	}
+}
+
+func TestSearchFilterOnlyAndUnscoredKeepUserLexicalColumn(t *testing.T) {
+	run := func(t *testing.T, req *types.SearchRequest) {
+		t.Helper()
+		db, mock, dump := newSQLCapture(t)
+		engine := newEngineWithDB(config.PGVectorConfig{}, db)
+		cols := chunkSearchColumnsWithLexical()
+		expectTableColumns(mock, "t1", cols...)
+		mock.ExpectQuery(`SELECT COUNT`).WillReturnRows(
+			sqlmock.NewRows([]string{"count"}).AddRow(1))
+		expectTableColumns(mock, "t1", cols...)
+		expectTx(mock, false)
+		mock.ExpectQuery(`SELECT "id", "_lexical"`).WillReturnRows(
+			sqlmock.NewRows([]string{"id", "_lexical"}).AddRow("x", "keep-me"))
+		mock.ExpectCommit()
+		result, err := engine.Search(context.Background(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
+		got := dump.String()
+		assertSQLLacks(t, got, "pgvector.lexical")
+		if len(result.Chunks) != 1 {
+			t.Fatalf("chunks = %#v", result.Chunks)
+		}
+		if stringValue(result.Chunks[0]["_lexical"]) != "keep-me" {
+			t.Fatalf("user _lexical = %#v, want keep-me", result.Chunks[0]["_lexical"])
+		}
+		if _, ok := result.Chunks[0][lexicalFlagField]; ok {
+			t.Fatal("pgvector.lexical leaked to the caller")
+		}
+	}
+
+	t.Run("filter-only", func(t *testing.T) {
+		run(t, &types.SearchRequest{
+			IndexNames:   []string{"t1"},
+			KbIDs:        []string{"kb-1"},
+			SelectFields: []string{"id", "_lexical"},
+			Limit:        10,
+		})
+	})
+	t.Run("unscored", func(t *testing.T) {
+		req := hybridRequest("0,0", 10, 10, 10)
+		req.SelectFields = []string{"id", "_lexical"}
+		run(t, req)
+	})
+}
+
+func TestSearchFusionSQLLexicalMarkerOnce(t *testing.T) {
+	db, mock, dump := newSQLCapture(t)
+	engine := newEngineWithDB(config.PGVectorConfig{}, db)
+	expectTableColumns(mock, "t1", chunkSearchColumns()...)
+	expectTableColumns(mock, "t1", chunkSearchColumns()...)
+	expectLexemeProbe(mock, "hello", `'hello':1`)
+	expectTx(mock, true)
+	mock.ExpectQuery(`to_bm25query`).WillReturnRows(
+		sqlmock.NewRows([]string{"id", "pagerank_fea", "_score", lexicalFlagField}).
+			AddRow("kw", 0, 0, true))
+	mock.ExpectCommit()
+	if _, err := engine.Search(context.Background(), hybridRequest("0.001,1", 2, 10, 10)); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+	got := dump.String()
+	proj, order := fusedProjectionAndOrder(got)
+	if order == "" {
+		t.Fatalf("fused ORDER BY missing:\n%s", got)
+	}
+	if n := strings.Count(proj, `"pgvector.lexical"`); n != 1 {
+		t.Fatalf("projection contains pgvector.lexical %d times, want 1:\n%s", n, got)
+	}
+	if n := strings.Count(order, `"pgvector.lexical"`); n != 1 {
+		t.Fatalf("ORDER BY contains pgvector.lexical %d times, want 1:\n%s", n, got)
+	}
+	assertSQLHas(t, got, `COLLATE "C"`)
 }

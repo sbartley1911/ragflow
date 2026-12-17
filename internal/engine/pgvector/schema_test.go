@@ -54,6 +54,15 @@ func TestPGVectorDimensionDDL(t *testing.T) {
 	}
 }
 
+func TestValidFieldNameRejectsLexicalMarker(t *testing.T) {
+	if validFieldName("pgvector.lexical") {
+		t.Fatal(`validFieldName("pgvector.lexical") = true, want false`)
+	}
+	if !validFieldName("_lexical") {
+		t.Fatal(`validFieldName("_lexical") = false, want true`)
+	}
+}
+
 func TestPGVectorBM25DDL(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {
