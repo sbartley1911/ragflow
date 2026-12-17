@@ -135,10 +135,15 @@ func fusionExplainViolations(root *explainPlanNode, cat chunkIndexCatalog) []str
 // pkeyPointLookupCond reports whether Index Cond is exactly pk = a.pk after
 // stripping balanced outer parentheses. LHS is the pk column, optionally
 // quoted and optionally qualified by the inner alias t. The operator is
-// "=". RHS is exactly a.<pk>, optionally quoted, with no function, cast,
-// operator or concatenation left after reducing PostgreSQL's emitted
-// wrapping parens and ::type casts on a bare column reference. Nothing
-// else may appear.
+// "=". RHS is a.<pk>, optionally quoted. Each operand, after removing
+// balanced wrapping parentheses, is either that bare column reference or
+// exactly one cast of it to a value-preserving type (text, varchar, or
+// "character varying", compared case-insensitively). Those are the
+// value-preserving casts for the varchar(256)/varchar(128) id columns
+// (schema.go:69, 116, 137, 146). Chained casts, any other target type
+// (integer, bigint, bpchar, character, name, numeric, uuid, …), a cast of
+// anything but the bare column, functions, operators, and concatenation
+// fail.
 func pkeyPointLookupCond(indexCond, pk string) bool {
 	if indexCond == "" || pk == "" {
 		return false
@@ -147,7 +152,8 @@ func pkeyPointLookupCond(indexCond, pk string) bool {
 	if !ok {
 		return false
 	}
-	return identIsInnerPK(stripOperand(lhs), pk) && identIsOuterPK(stripOperand(rhs), pk)
+	return pkeyOperandBareOrOneAllowlistedCast(lhs, pk, identIsInnerPK) &&
+		pkeyOperandBareOrOneAllowlistedCast(rhs, pk, identIsOuterPK)
 }
 
 func stripBalancedOuterParens(s string) string {
@@ -244,21 +250,104 @@ func splitTopLevelEquals(s string) (lhs, rhs string, ok bool) {
 	return lhs, rhs, true
 }
 
-// stripOperand peels wrapping parentheses and a trailing ::type cast from a
-// single operand so PostgreSQL's emitted `(id)::text` reduces to `id`. A
-// function, concatenation, or extra operator survives and fails ident match.
+// stripOperand peels wrapping parentheses from a single operand. It does
+// not remove any trailing ::type: chained or value-changing casts must
+// remain visible to pkeyOperandBareOrOneAllowlistedCast.
 func stripOperand(s string) string {
-	for {
-		next := stripBalancedOuterParens(s)
-		trimmed := strings.TrimSpace(next)
-		cast := strings.LastIndex(trimmed, "::")
-		if cast > 0 && identToken(trimmed[cast+2:]) {
-			next = strings.TrimSpace(trimmed[:cast])
+	return stripBalancedOuterParens(s)
+}
+
+// pkeyOperandBareOrOneAllowlistedCast reports whether expr, after removing
+// balanced wrapping parentheses, is the bare pk column (via identOK) or
+// exactly one allowlisted ::type cast of that bare column.
+func pkeyOperandBareOrOneAllowlistedCast(expr, pk string, identOK func(string, string) bool) bool {
+	s := stripOperand(expr)
+	if identOK(s, pk) {
+		return true
+	}
+	inner, typ, ok := splitOneTopLevelCast(s)
+	if !ok || !allowlistedCastType(typ) {
+		return false
+	}
+	return identOK(stripOperand(inner), pk)
+}
+
+// splitOneTopLevelCast splits expr::type at the last :: that sits outside
+// parentheses and quotes. The type is the remainder of the operand.
+func splitOneTopLevelCast(s string) (expr, typ string, ok bool) {
+	s = strings.TrimSpace(s)
+	cast := -1
+	depth := 0
+	inQuote := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inQuote {
+			if c == '"' {
+				if i+1 < len(s) && s[i+1] == '"' {
+					i++
+					continue
+				}
+				inQuote = false
+			}
+			continue
 		}
-		if next == s {
-			return next
+		switch c {
+		case '"':
+			inQuote = true
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth < 0 {
+				return "", "", false
+			}
+		case ':':
+			if depth == 0 && i+1 < len(s) && s[i+1] == ':' {
+				cast = i
+				i++
+			}
 		}
-		s = next
+	}
+	if cast <= 0 || depth != 0 || inQuote {
+		return "", "", false
+	}
+	expr = strings.TrimSpace(s[:cast])
+	typ = strings.TrimSpace(s[cast+2:])
+	if expr == "" || typ == "" {
+		return "", "", false
+	}
+	return expr, typ, true
+}
+
+func allowlistedCastType(typ string) bool {
+	typ = strings.TrimSpace(typ)
+	if typ == "" {
+		return false
+	}
+	var name string
+	if typ[0] == '"' {
+		inner, ok := unquoteSQLIdent(typ)
+		if !ok {
+			return false
+		}
+		name = inner
+	} else {
+		parts := strings.Fields(typ)
+		if len(parts) == 0 {
+			return false
+		}
+		for _, p := range parts {
+			if !identToken(p) {
+				return false
+			}
+		}
+		name = strings.Join(parts, " ")
+	}
+	switch strings.ToLower(name) {
+	case "text", "varchar", "character varying":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -594,11 +683,19 @@ func TestPkeyPointLookupCond(t *testing.T) {
 		ok   bool
 	}{
 		{`((id)::text = (a.id)::text)`, true},
-		{`("id" = a."id")`, true},
 		{`(id = a.id)`, true},
-		{`(id)::text = a.id`, true},
+		{`("id" = a."id")`, true},
 		{`(t.id = a.id)`, true},
+		{`((id)::character varying = (a.id)::character varying)`, true},
+		{`(id)::text = a.id`, true},
 		{`(t."id" = a."id")`, true},
+		{`((id)::varchar = (a.id)::varchar)`, true},
+		{`((id)::"character varying" = (a.id)::"character varying")`, true},
+		{`(id = ((a.id)::integer)::text)`, false},
+		{`((id)::integer = (a.id)::integer)`, false},
+		{`(id = (a.id)::bpchar)`, false},
+		{`(id = ((a.id)::text)::text)`, false},
+		{`((lower(id))::text = (a.id)::text)`, false},
 		{`((id)::text = 'keyword'::text)`, false},
 		{`(id = 'x')`, false},
 		{``, false},
@@ -621,6 +718,7 @@ func TestExplainGuardPkeyIndexCondModifiedFails(t *testing.T) {
 		"pkey_index_cond_lower.json",
 		"pkey_index_cond_id2.json",
 		"pkey_index_cond_and.json",
+		"pkey_index_cond_cast_chain.json",
 	} {
 		errs := fusionExplainViolations(loadPlanFixture(t, file), syntheticCatalog(t))
 		if len(errs) == 0 {
