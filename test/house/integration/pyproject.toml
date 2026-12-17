@@ -11,3 +11,13 @@ dependencies = ["pytest==8.4.2"]
 testpaths = ["."]
 addopts = "-ra --tb=short"
 python_files = ["test_*.py"]
+
+[tool.ruff]
+target-version = "py311"
+exclude = [".venv", ".pytest_cache"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+explicit_package_bases = true
+exclude = ["(?x)(\\.venv/|\\.pytest_cache/)"]

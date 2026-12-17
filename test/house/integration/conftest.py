@@ -7,7 +7,7 @@
 # - https://docs.python.org/3/library/urllib.request.html (Request, urlopen)
 # - https://docs.python.org/3/library/urllib.error.html (HTTPError, URLError)
 # - https://docs.python.org/3/library/http.client.html (HTTPResponse)
-# - https://docs.python.org/3/library/subprocess.html (run)
+# - https://docs.python.org/3/library/subprocess.html (run, TimeoutExpired)
 # - https://docs.python.org/3/reference/compound_stmts.html (try)
 # - https://typing.python.org/en/latest/spec/syntax.html (X | Y unions)
 # pytest fixtures: https://docs.pytest.org/en/stable/how-to/fixtures.html
@@ -41,6 +41,12 @@ SMALL_FILES = (
     "table.pdf",
     "scanned.pdf",
 )
+RESTART_DEADLINE_S = 300.0
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    assert isinstance(value, dict), value
+    return value
 
 
 def api_root() -> str:
@@ -90,14 +96,14 @@ def upload_file(dataset_id: str, path: Path, token: str) -> dict[str, Any]:
     filename = path.name
     file_bytes = path.read_bytes()
     parts = [
-        f"--{boundary}\r\n".encode("utf-8"),
+        f"--{boundary}\r\n".encode(),
         (
             f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
             "Content-Type: application/octet-stream\r\n\r\n"
-        ).encode("utf-8"),
+        ).encode(),
         file_bytes,
         b"\r\n",
-        f"--{boundary}--\r\n".encode("utf-8"),
+        f"--{boundary}--\r\n".encode(),
     ]
     payload, _ = api(
         "POST",
@@ -108,7 +114,9 @@ def upload_file(dataset_id: str, path: Path, token: str) -> dict[str, Any]:
         timeout=120,
     )
     assert payload.get("code") == 0, payload
-    return payload["data"][0]
+    data = payload.get("data")
+    assert isinstance(data, list) and data, payload
+    return _mapping(data[0])
 
 
 def wait_parsed(dataset_id: str, document_id: str, token: str, timeout: int = 600) -> dict[str, Any]:
@@ -120,12 +128,15 @@ def wait_parsed(dataset_id: str, document_id: str, token: str, timeout: int = 60
             f"/datasets/{dataset_id}/documents",
             token=token,
         )
-        docs = []
+        docs: list[dict[str, Any]] = []
         if payload.get("code") == 0:
             data = payload.get("data") or {}
-            docs = data.get("docs") or data.get("documents") or []
+            raw: Any
             if isinstance(data, list):
-                docs = data
+                raw = data
+            else:
+                raw = data.get("docs") or data.get("documents") or []
+            docs = [_mapping(item) for item in raw if isinstance(item, dict)]
         for doc in docs:
             if doc.get("id") == document_id:
                 last = doc
@@ -291,7 +302,7 @@ def _create_dataset(token: str, models: dict[str, str], name: str) -> dict[str, 
         token,
     )
     assert payload.get("code") == 0, payload
-    return payload["data"]
+    return _mapping(payload.get("data"))
 
 
 @pytest.fixture(scope="session")
@@ -372,11 +383,26 @@ def ingested(token: str, models: dict[str, str]) -> dict[str, Any]:
 def restarted(ingested: dict[str, Any], token: str) -> dict[str, Any]:
     command = os.environ.get("RAGFLOW_RESTART_CMD")
     if not command:
-        pytest.skip("RAGFLOW_RESTART_CMD is not set")
-    subprocess.run(command, shell=True, check=True, capture_output=True)
-    deadline = time.monotonic() + 300
+        pytest.fail(
+            "RAGFLOW_RESTART_CMD is unset; the documented full run "
+            "(scripts/run.sh / scripts/start-stack.sh) must set it"
+        )
+    started = time.monotonic()
+    try:
+        subprocess.run(
+            command,
+            shell=True,
+            check=True,
+            capture_output=True,
+            timeout=RESTART_DEADLINE_S,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise TimeoutError(
+            f"RAGFLOW_RESTART_CMD exceeded the {RESTART_DEADLINE_S:.0f}s "
+            "readiness deadline"
+        ) from error
     last_error = ""
-    while time.monotonic() < deadline:
+    while time.monotonic() - started < RESTART_DEADLINE_S:
         try:
             payload, _ = api("GET", "/datasets", token=token, timeout=5)
             if payload.get("code") == 0:

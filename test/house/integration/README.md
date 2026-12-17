@@ -6,9 +6,24 @@ One command, from a checkout that already has the stack running:
 ./test/house/integration/scripts/run.sh
 ```
 
-`uv run pytest` in this directory is the same suite. It talks to RAGFlow only
-over HTTP (`/api/v1`). SQL plans, index sizes and S3 object lists are collected
-by `scripts/collect_evidence.sh`, not by pytest.
+That documented run exports `RAGFLOW_RESTART_CMD` (default
+`docker restart rsi230-ragflow`) for the Compose stack
+`scripts/start-stack.sh` starts. An unset command is a test failure, not a
+skip. The restart subprocess is bounded by the 300s readiness deadline.
+
+`uv run pytest` in this directory is the same HTTP suite, but without
+`RAGFLOW_RESTART_CMD` the restart test fails. Pytest talks to RAGFlow only
+over HTTP (`/api/v1`). SQL plans, index sizes, S3 object counts and
+dataset-scoped delete evidence are collected by `scripts/collect_evidence.sh`
+(`sql` or `delete`), not by pytest.
+
+## RAGFLOW_RESTART_CMD
+
+- Set by `scripts/run.sh` and recorded by `scripts/start-stack.sh` for the
+  `rsi230-ragflow` container.
+- Override if the stack uses a different restart command.
+- `conftest.py` fails the suite when it is unset, and `subprocess.run` uses
+  `timeout` so a hung restart cannot outlast the readiness deadline.
 
 ## Corpus (CC0-1.0, original house text)
 

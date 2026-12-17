@@ -2,9 +2,12 @@
 # - https://docs.python.org/3/library/json.html (Basic Usage)
 # - https://docs.python.org/3/library/os.html (environ)
 # - https://docs.python.org/3/library/pathlib.html (Path)
+# - https://docs.python.org/3/library/time.html (monotonic, sleep)
 # - https://docs.python.org/3/reference/simple_stmts.html (assert)
 # pytest assertions: https://docs.pytest.org/en/stable/how-to/assert.html
 # pytest.approx: https://docs.pytest.org/en/stable/reference/reference.html#pytest-approx
+# RSI-224 contract: test/house/rerank/README.md (LocalAI /rerank, Bearer,
+# model/query/documents/top_n) and test/house/rerank/test_rerank.py (RerankStub).
 # PEP 8: https://peps.python.org/pep-0008/
 """RSI-230 HTTP checks: parse, BM25, KNN, hybrid, rerank, restart, delete."""
 
@@ -12,31 +15,60 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from conftest import (
     BM25_TOKEN,
+    CORPUS,
     KNN_TOKEN,
     OCR_TOKEN,
     SMALL_FILES,
-    TABLE_TOKEN,
     api,
     chunk_texts,
+    upload_file,
+    wait_parsed,
 )
 
 EVIDENCE = Path(os.environ.get("EVIDENCE_DIR", "/tmp/rsi230-evidence"))
+STUB_CALL_LOG = Path(
+    os.environ.get("STUB_CALL_LOG", "/tmp/rsi230-stub/rerank-calls.jsonl")
+)
 
 
-def _doc(ingested: dict, name: str) -> dict:
-    for item in ingested["docs"]:
-        if item["file"] == name:
-            return item
-    raise KeyError(name)
+def _norm(text: Any) -> str:
+    return " ".join(str(text).split()).lower()
 
 
-def test_a_every_document_parsed(ingested: dict) -> None:
+def _chunk_content(chunk: dict[str, Any]) -> str:
+    return _norm(chunk.get("content_with_weight") or chunk.get("content") or "")
+
+
+def _matches_document(chunk: dict[str, Any], document: Any) -> bool:
+    left = _chunk_content(chunk)
+    right = _norm(document)
+    if not left or not right:
+        return False
+    return left == right or left in right or right in left
+
+
+def _last_rerank_record() -> dict[str, Any]:
+    assert STUB_CALL_LOG.is_file(), STUB_CALL_LOG
+    records: list[dict[str, Any]] = []
+    for line in STUB_CALL_LOG.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        item = json.loads(line)
+        assert isinstance(item, dict), item
+        records.append(item)
+    assert records, STUB_CALL_LOG
+    return records[-1]
+
+
+def test_a_every_document_parsed(ingested: dict[str, Any]) -> None:
     names = {item["file"] for item in ingested["docs"]}
     assert names == set(SMALL_FILES), names
     for item in ingested["docs"]:
@@ -44,7 +76,7 @@ def test_a_every_document_parsed(ingested: dict) -> None:
         assert int(item["chunk_count"]) > 0, item
 
 
-def test_b_chunk_counts_nonzero_and_recorded(ingested: dict) -> None:
+def test_b_chunk_counts_nonzero_and_recorded(ingested: dict[str, Any]) -> None:
     counts = {item["file"]: int(item["chunk_count"]) for item in ingested["docs"]}
     counts["large.md"] = int(ingested["large_chunk_count"])
     assert all(value > 0 for value in counts.values()), counts
@@ -58,7 +90,7 @@ def test_b_chunk_counts_nonzero_and_recorded(ingested: dict) -> None:
         assert counts == prior, (counts, prior)
 
 
-def test_c_chunks_have_text_via_api(ingested: dict, token: str) -> None:
+def test_c_chunks_have_text_via_api(ingested: dict[str, Any], token: str) -> None:
     dataset_id = ingested["small_dataset_id"]
     for item in ingested["docs"]:
         payload, _ = api(
@@ -77,7 +109,7 @@ def test_c_chunks_have_text_via_api(ingested: dict, token: str) -> None:
             assert OCR_TOKEN in blob.replace(" ", ""), item
 
 
-def test_d_metadata_lists_documents(ingested: dict, token: str) -> None:
+def test_d_metadata_lists_documents(ingested: dict[str, Any], token: str) -> None:
     payload, _ = api(
         "GET",
         f"/datasets/{ingested['small_dataset_id']}/documents",
@@ -89,7 +121,7 @@ def test_d_metadata_lists_documents(ingested: dict, token: str) -> None:
     assert len(docs) == len(SMALL_FILES), payload
 
 
-def test_e_text_weight_only_hits_text_pdf(ingested: dict, token: str) -> None:
+def test_e_text_weight_only_hits_text_pdf(ingested: dict[str, Any], token: str) -> None:
     """Keyword hit at vector_similarity_weight=0.
 
     Recall is KNN plus RerankWithKNN, not BM25 SQL. retrieval.go pins fusion
@@ -122,7 +154,7 @@ def test_e_text_weight_only_hits_text_pdf(ingested: dict, token: str) -> None:
     )
 
 
-def test_f_knn_only_hits_markdown(ingested: dict, token: str) -> None:
+def test_f_knn_only_hits_markdown(ingested: dict[str, Any], token: str) -> None:
     payload, _ = api(
         "POST",
         "/retrieval",
@@ -146,7 +178,7 @@ def test_f_knn_only_hits_markdown(ingested: dict, token: str) -> None:
     )
 
 
-def test_g_hybrid_returns_both(ingested: dict, token: str) -> None:
+def test_g_hybrid_returns_both(ingested: dict[str, Any], token: str) -> None:
     payload, _ = api(
         "POST",
         "/retrieval",
@@ -170,10 +202,12 @@ def test_g_hybrid_returns_both(ingested: dict, token: str) -> None:
     )
 
 
-def test_h_rerank_order_matches_stub(ingested: dict, token: str) -> None:
-    # RerankByModel blends sim = tkWeight*tsim + vtWeight*modelSim
-    # (internal/service/nlp/reranker.go). vtWeight=0 ignores the stub.
-    # vtWeight=1 ranks by the RSI-224 stub scores (index 1 → 0.9, index 0 → 0.2).
+def test_h_rerank_order_matches_stub(ingested: dict[str, Any], token: str) -> None:
+    # RSI-224: test/house/rerank/test_rerank.py RerankStub and README.md
+    # LocalAI path /rerank, Bearer, body model/query/documents/top_n.
+    # Stub scores index 1 → 0.9 then index 0 → 0.2. Final order is that order,
+    # mapped to the documents the stub actually received — not a swap of the
+    # unre-ranked pair.
     payload, _ = api(
         "POST",
         "/retrieval",
@@ -190,40 +224,39 @@ def test_h_rerank_order_matches_stub(ingested: dict, token: str) -> None:
     assert payload.get("code") == 0, payload
     chunks = (payload.get("data") or {}).get("chunks") or []
     assert len(chunks) >= 2, payload
+    record = _last_rerank_record()
+    assert record["path"] == "/rerank", record
+    assert record.get("authorization_present") is True
+    assert record.get("authorization_is_bearer") is True
+    body = record.get("body") or {}
+    assert "model" in body, record
+    assert "query" in body, record
+    assert "documents" in body, record
+    assert "top_n" in body, record
+    documents = body["documents"]
+    assert isinstance(documents, list) and len(documents) >= 2, record
+    assert _matches_document(chunks[0], documents[1]), {
+        "returned": _chunk_content(chunks[0]),
+        "stub_index_1": _norm(documents[1]),
+    }
+    assert _matches_document(chunks[1], documents[0]), {
+        "returned": _chunk_content(chunks[1]),
+        "stub_index_0": _norm(documents[0]),
+    }
     first_vs = float(chunks[0].get("vector_similarity") or 0)
     second_vs = float(chunks[1].get("vector_similarity") or 0)
     assert first_vs == pytest.approx(0.9, abs=0.02), payload
     assert second_vs == pytest.approx(0.2, abs=0.02), payload
-    assert first_vs > second_vs
-    baseline, _ = api(
-        "POST",
-        "/retrieval",
-        {
-            "dataset_ids": [ingested["small_dataset_id"]],
-            "question": f"{BM25_TOKEN} {KNN_TOKEN}",
-            "vector_similarity_weight": 1,
-            "similarity_threshold": 0,
-            "page_size": 2,
-        },
-        token,
-    )
-    base_chunks = (baseline.get("data") or {}).get("chunks") or []
-    assert len(base_chunks) >= 2, baseline
-    reranked_ids = [item.get("id") or item.get("chunk_id") for item in chunks[:2]]
-    base_ids = [item.get("id") or item.get("chunk_id") for item in base_chunks[:2]]
-    assert reranked_ids[0] != reranked_ids[1]
-    # Stub order is the final order: 0.9 then 0.2. Baseline without rerank_id
-    # uses engine KNN scores, so the ID pair is the swap when those two chunks
-    # were the stub's documents[0] and documents[1].
-    if set(reranked_ids) == set(base_ids) and reranked_ids != base_ids:
-        assert reranked_ids[0] == base_ids[1], (reranked_ids, base_ids)
-        assert reranked_ids[1] == base_ids[0], (reranked_ids, base_ids)
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     (EVIDENCE / f"retrieval-rerank-run{ingested['run_id']}.json").write_text(
         json.dumps(
             {
-                "reranked_ids": reranked_ids,
-                "base_ids": base_ids,
+                "reranked_ids": [
+                    item.get("id") or item.get("chunk_id") for item in chunks[:2]
+                ],
+                "stub_path": record["path"],
+                "authorization_present": True,
+                "body_keys": sorted(body),
                 "vector_similarity": [first_vs, second_vs],
             },
             indent=2,
@@ -232,30 +265,52 @@ def test_h_rerank_order_matches_stub(ingested: dict, token: str) -> None:
     )
 
 
-def test_i_two_dataset_small_returns_topn(ingested: dict, token: str) -> None:
+def test_i_two_dataset_small_returns_topn(ingested: dict[str, Any], token: str) -> None:
+    small_ids = {
+        str(chunk.get("chunk_id") or chunk.get("id"))
+        for item in ingested["docs"]
+        for chunk in item["chunks"]
+    }
+    assert len(small_ids) >= 6, small_ids
     payload, _ = api(
         "POST",
         "/retrieval",
         {
             "dataset_ids": [ingested["small_dataset_id"]],
-            "question": BM25_TOKEN,
+            "question": (
+                "RSI-230 knnprobealpha xanthophyllous xlsx-probe-rsi230 "
+                "ocrprobetoken house-docx-probe-rsi230 rsi230tablecell"
+            ),
             "vector_similarity_weight": 1,
-            "similarity_threshold": 0,
+            # 0 is rewritten to 0.1 inside GetVector (retrieval.go). A tiny
+            # positive floor keeps the kNN filter from dropping the small set.
+            "similarity_threshold": 1e-6,
             "page_size": 5,
-            "top_k": 5,
+            "size": 5,
+            "knn_top_k": 1024,
+            "knn_num_candidates": 2048,
         },
         token,
     )
     assert payload.get("code") == 0, payload
     chunks = (payload.get("data") or {}).get("chunks") or []
-    assert chunks, payload
-    assert len(chunks) <= 5, len(chunks)
+    ids = [str(item.get("id") or item.get("chunk_id")) for item in chunks]
+    assert len(chunks) == 5, payload
+    assert len(set(ids)) == 5, ids
+    assert set(ids) <= small_ids, (ids, small_ids)
+    for item in chunks:
+        kb_id = item.get("kb_id")
+        if kb_id:
+            assert kb_id == ingested["small_dataset_id"], item
     (EVIDENCE / f"retrieval-twodataset-run{ingested['run_id']}.json").write_text(
         json.dumps(
             {
                 "small_hits": len(chunks),
+                "distinct_ids": len(set(ids)),
                 "large_chunk_count": ingested["large_chunk_count"],
-                "small_chunk_count": sum(int(item["chunk_count"]) for item in ingested["docs"]),
+                "small_chunk_count": sum(
+                    int(item["chunk_count"]) for item in ingested["docs"]
+                ),
             },
             indent=2,
         ),
@@ -263,7 +318,7 @@ def test_i_two_dataset_small_returns_topn(ingested: dict, token: str) -> None:
     )
 
 
-def test_j_restart_loses_nothing(restarted: dict, token: str) -> None:
+def test_j_restart_loses_nothing(restarted: dict[str, Any], token: str) -> None:
     payload, _ = api(
         "GET",
         f"/datasets/{restarted['small_dataset_id']}/documents",
@@ -289,7 +344,7 @@ def test_j_restart_loses_nothing(restarted: dict, token: str) -> None:
     assert (retrieval.get("data") or {}).get("chunks"), retrieval
 
 
-def test_k_delete_dataset_removes_documents(ingested: dict, token: str) -> None:
+def test_k_delete_dataset_removes_documents(ingested: dict[str, Any], token: str) -> None:
     victim, _ = api(
         "POST",
         "/datasets",
@@ -303,10 +358,7 @@ def test_k_delete_dataset_removes_documents(ingested: dict, token: str) -> None:
     )
     assert victim.get("code") == 0, victim
     dataset_id = victim["data"]["id"]
-    doc = ingested["docs"][0]
-    # Re-upload a tiny markdown through HTTP so delete has objects and rows.
-    from conftest import CORPUS, upload_file, wait_parsed
-
+    tenant_id = ingested["tenant_id"]
     uploaded = upload_file(dataset_id, CORPUS / "notes.md", token)
     parse, _ = api(
         "POST",
@@ -316,8 +368,18 @@ def test_k_delete_dataset_removes_documents(ingested: dict, token: str) -> None:
     )
     assert parse.get("code") == 0, parse
     wait_parsed(dataset_id, uploaded["id"], token)
+    EVIDENCE.mkdir(parents=True, exist_ok=True)
+    (EVIDENCE / "delete-victim.json").write_text(
+        json.dumps({"dataset_id": dataset_id, "tenant_id": tenant_id}),
+        encoding="utf-8",
+    )
+    ready = EVIDENCE / "delete-before.ready"
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and not ready.exists():
+        time.sleep(0.25)
     deleted, _ = api("DELETE", "/datasets", {"ids": [dataset_id]}, token, timeout=120)
     assert deleted.get("code") == 0, deleted
+    (EVIDENCE / "delete-after.request").write_text("1", encoding="utf-8")
     listed, _ = api("GET", f"/datasets/{dataset_id}", token=token)
     assert listed.get("code") != 0, listed
     retrieval, _ = api(
@@ -334,4 +396,3 @@ def test_k_delete_dataset_removes_documents(ingested: dict, token: str) -> None:
     )
     chunks = (retrieval.get("data") or {}).get("chunks") or []
     assert not chunks, retrieval
-    _ = doc

@@ -3,6 +3,8 @@
 # - https://docs.python.org/3/library/zipfile.html (ZipFile, ZIP_DEFLATED)
 # - https://docs.python.org/3/library/hashlib.html (sha256)
 # - https://docs.python.org/3/reference/simple_stmts.html (assert)
+# - https://docs.python.org/3/reference/compound_stmts.html (try)
+# Pillow is an optional generator dependency, guarded at import; not in uv.lock.
 # PEP 8: https://peps.python.org/pep-0008/
 """Build the committed RSI-230 corpus. Original house text; CC0-1.0."""
 
@@ -112,45 +114,49 @@ def glyph(ch: str) -> int:
     return _FONT_5X7.get(ch.upper(), 0x1F111)
 
 
+def _scanned_raster_fallback() -> tuple[int, int, bytes]:
+    message = OCR_TOKEN.upper()
+    scale = 32
+    pad = 32
+    glyph_w = 6 * scale
+    glyph_h = 8 * scale
+    width = pad * 2 + len(message) * glyph_w
+    height = pad * 2 + glyph_h
+    pixels = bytearray(b"\xff" * (width * height))
+    for index, ch in enumerate(message):
+        bits = glyph(ch)
+        for row in range(7):
+            for col in range(5):
+                on = bits & (1 << (row * 5 + col))
+                if not on:
+                    continue
+                for dy in range(scale):
+                    for dx in range(scale):
+                        x = pad + index * glyph_w + col * scale + dx
+                        y = pad + row * scale + dy
+                        pixels[y * width + x] = 0x10
+    return width, height, bytes(pixels)
+
+
+def _scanned_raster() -> tuple[int, int, bytes]:
+    # Pillow is optional (corpus generator only). Guard so mypy against the
+    # locked pytest environment (no Pillow) still passes.
+    try:
+        from PIL import Image, ImageDraw, ImageFont  # type: ignore[import-not-found]
+    except ImportError:
+        return _scanned_raster_fallback()
+    font = ImageFont.load_default(size=64)
+    text = f"SCANNED {OCR_TOKEN}"
+    image = Image.new("L", (1600, 240), 255)
+    ImageDraw.Draw(image).text((48, 70), text, font=font, fill=0)
+    width, height = image.size
+    return int(width), int(height), bytes(image.tobytes())
+
+
 def scanned_pdf(path: Path) -> None:
     # Image-only page (no text operators). DeepDOC OCRs it.
     # Prefer Pillow's bundled default TTF so glyphs look like Latin letters.
-    try:
-        from PIL import Image, ImageDraw, ImageFont
-
-        font = ImageFont.load_default(size=64)
-        text = f"SCANNED {OCR_TOKEN}"
-        image = Image.new("L", (1600, 240), 255)
-        ImageDraw.Draw(image).text((48, 70), text, font=font, fill=0)
-        width, height = image.size
-        stream_bytes = image.tobytes()
-    except Exception:
-        message = OCR_TOKEN.upper()
-        scale = 32
-        pad = 32
-        glyph_w = 6 * scale
-        glyph_h = 8 * scale
-        width = pad * 2 + len(message) * glyph_w
-        height = pad * 2 + glyph_h
-        pixels = bytearray(b"\xff" * (width * height))
-        for index, ch in enumerate(message):
-            bits = glyph(ch)
-            for row in range(7):
-                for col in range(5):
-                    on = bits & (1 << (row * 5 + col))
-                    if not on:
-                        continue
-                    for dy in range(scale):
-                        for dx in range(scale):
-                            x = pad + index * glyph_w + col * scale + dx
-                            y = pad + row * scale + dy
-                            pixels[y * width + x] = 0x10
-        stream_bytes = bytes(pixels)
-    image = (
-        f"<< /Type /XObject /Subtype /Image /Width {width} /Height {height} "
-        f"/ColorSpace /DeviceGray /BitsPerComponent 8 /Length {len(stream_bytes)} >>\n"
-        f"stream\n"
-    )
+    width, height, stream_bytes = _scanned_raster()
     # write_pdf uses latin-1 strings; keep image as binary via a raw write instead.
     page = (
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
@@ -167,11 +173,7 @@ def scanned_pdf(path: Path) -> None:
         page,
         contents,
     ]
-    parts = ["%PDF-1.4\n"]
-    offsets = [0]
-    encoded_objects: list[bytes] = []
-    for body in objects:
-        encoded_objects.append(body.encode("latin-1"))
+    encoded_objects: list[bytes] = [item.encode("latin-1") for item in objects]
     encoded_objects.append(
         (
             f"<< /Type /XObject /Subtype /Image /Width {width} /Height {height} "
@@ -182,11 +184,11 @@ def scanned_pdf(path: Path) -> None:
         + b"\nendstream"
     )
     buf = bytearray(b"%PDF-1.4\n")
-    obj_offsets = []
-    for index, body in enumerate(encoded_objects, start=1):
+    obj_offsets: list[int] = []
+    for index, encoded in enumerate(encoded_objects, start=1):
         obj_offsets.append(len(buf))
         buf.extend(f"{index} 0 obj\n".encode("latin-1"))
-        buf.extend(body)
+        buf.extend(encoded)
         buf.extend(b"\nendobj\n")
     xref_at = len(buf)
     buf.extend(f"xref\n0 {len(encoded_objects) + 1}\n0000000000 65535 f \n".encode("latin-1"))
@@ -226,7 +228,7 @@ def large_markdown(path: Path) -> None:
 
 
 def write_docx(path: Path) -> None:
-    document = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    document = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:body>
     <w:p><w:r><w:t>RSI-230 DOCX corpus. Original house prose. CC0-1.0.</w:t></w:r></w:p>

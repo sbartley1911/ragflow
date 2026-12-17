@@ -151,7 +151,11 @@ main() {
   export STACK_ENV_FILE="$ENV_FILE"
   export STUB_LOG_DIR=/tmp/rsi230-stub
   docker compose -f "$STACK/docker-compose.yaml" --env-file "$ENV_FILE" up -d
+  # Bound restart used by pytest test_j. run.sh also exports this for the
+  # documented full run; an unset value there is a test failure, not a skip.
+  echo "docker restart rsi230-ragflow" > "$OUT/ragflow-restart-cmd"
   echo "RAGFLOW_API_URL=http://127.0.0.1:19380"
+  echo "RAGFLOW_RESTART_CMD=docker restart rsi230-ragflow"
   echo "stack started kind=$(cat "$STACK_KIND_FILE")"
 }
 
