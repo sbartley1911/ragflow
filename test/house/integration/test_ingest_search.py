@@ -228,13 +228,28 @@ def test_h_rerank_order_matches_stub(ingested: dict[str, Any], token: str) -> No
     assert record["path"] == "/rerank", record
     assert record.get("authorization_present") is True
     assert record.get("authorization_is_bearer") is True
-    body = record.get("body") or {}
-    assert "model" in body, record
-    assert "query" in body, record
-    assert "documents" in body, record
-    assert "top_n" in body, record
+    body = record.get("body")
+    assert isinstance(body, dict), record
+    # RSI-224 contract: test/house/rerank/README.md (LocalAI POST /rerank
+    # JSON model, query, documents, top_n) and test/house/rerank/test_rerank.py
+    # (RerankStub records the received body; omitted keys stay omitted).
+    present = record.get("fields_present") or {}
+    types = record.get("field_types") or {}
+    for key in ("model", "query", "documents", "top_n"):
+        assert key in body, record
+        assert body[key] is not None, record
+        assert present.get(key) is True, record
+    assert isinstance(body["model"], str) and body["model"] != "", record
+    assert types.get("model") == "str", record
+    assert isinstance(body["query"], str) and body["query"] != "", record
+    assert types.get("query") == "str", record
     documents = body["documents"]
     assert isinstance(documents, list) and len(documents) >= 2, record
+    assert all(isinstance(item, str) for item in documents), record
+    assert types.get("documents") == "list", record
+    assert isinstance(body["top_n"], int) and not isinstance(body["top_n"], bool), record
+    assert body["top_n"] >= 1, record
+    assert types.get("top_n") == "int", record
     assert _matches_document(chunks[0], documents[1]), {
         "returned": _chunk_content(chunks[0]),
         "stub_index_1": _norm(documents[1]),
@@ -257,6 +272,8 @@ def test_h_rerank_order_matches_stub(ingested: dict[str, Any], token: str) -> No
                 "stub_path": record["path"],
                 "authorization_present": True,
                 "body_keys": sorted(body),
+                "fields_present": present,
+                "field_types": types,
                 "vector_similarity": [first_vs, second_vs],
             },
             indent=2,

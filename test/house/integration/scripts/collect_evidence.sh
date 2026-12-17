@@ -24,11 +24,25 @@ hex_field() {
 
 s3_object_count() {
   local ds="$1"
-  local n
-  n=$(docker exec rsi230-s3 sh -c \
-    "mc ls --recursive local/owt-ragflow/objects/${ds}/ 2>/dev/null | wc -l" \
-    | tr -d ' ')
-  echo "${n:-0}"
+  local listing rc err n
+  err=$(mktemp)
+  set +e
+  listing=$(docker exec rsi230-s3 mc ls --recursive "local/owt-ragflow/objects/${ds}/" 2>"$err")
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ]; then
+    cat "$err" >&2
+    rm -f "$err"
+    echo "s3 listing failed for objects/${ds}/ (mc ls exit ${rc})" >&2
+    return 1
+  fi
+  rm -f "$err"
+  if [ -z "$listing" ]; then
+    echo 0
+    return 0
+  fi
+  n=$(printf '%s\n' "$listing" | wc -l | tr -d ' ')
+  echo "$n"
 }
 
 chunk_counts_sql() {
@@ -43,8 +57,12 @@ chunk_counts_sql() {
 dump_delete_phase() {
   local phase="$1" ds="$2" tenant="$3"
   local table="ragflow_${tenant}"
-  local s3_n
+  local s3_n captured
+  captured=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   echo "## delete phase=${phase} dataset_id=${ds} table=${table}"
+  echo "dataset_id=${ds}"
+  echo "run_started_at=${RSI230_RUN_STARTED_AT:-}"
+  echo "captured_at=${captured}"
   echo "### chunk rows (counts only; vector and tokenised columns non-null; no contents)"
   chunk_counts_sql "$table" "$ds"
   s3_n=$(s3_object_count "$ds")
@@ -137,6 +155,7 @@ watch_delete() {
     echo "after:"
     grep -E 'row_count|vector_nonnull|content_ltks_nonnull|s3_object_count=' "$OUT/delete-after.txt" || true
   } | tee -a "$OUT/delete-after.txt"
+  printf '%s\n' "$ds" > "$OUT/delete-watch.ok"
 }
 
 delete_report() {
