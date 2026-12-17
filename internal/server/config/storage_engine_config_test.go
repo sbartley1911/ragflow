@@ -22,6 +22,34 @@ import (
 	"github.com/spf13/viper"
 )
 
+func TestParseS3ConfigAddressingStyle(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		values map[string]interface{}
+		omitS3 bool
+		want   string
+	}{
+		{name: "omitted key", values: map[string]interface{}{"region_name": "us-east-1"}, want: "path"},
+		{name: "no s3 block", omitS3: true, want: "path"},
+		{name: "explicit empty", values: map[string]interface{}{"addressing_style": ""}, want: ""},
+		{name: "auto", values: map[string]interface{}{"addressing_style": "auto"}, want: "auto"},
+		{name: "path", values: map[string]interface{}{"addressing_style": "path"}, want: "path"},
+		{name: "virtual", values: map[string]interface{}{"addressing_style": "virtual"}, want: "virtual"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			v := viper.New()
+			if !test.omitS3 {
+				v.Set("s3", test.values)
+			}
+			cfg := &Config{}
+			cfg.parseS3Config(v)
+			if got := cfg.GetS3Config().AddressingStyle; got != test.want {
+				t.Fatalf("AddressingStyle = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
 func TestParseS3ConfigRegionAliases(t *testing.T) {
 	for _, test := range []struct {
 		name   string

@@ -466,6 +466,17 @@ func printHelp(args *serverArgs) {
 	}
 }
 
+// handleStorageInitError logs a storage.Init failure. Configuration-validation
+// errors (errors.Is ErrInvalidConfig) abort startup with one log line and a
+// non-zero exit. Network or connect errors keep the historical behaviour:
+// log and continue with storage unset.
+func handleStorageInitError(err error) {
+	if errors.Is(err, storage.ErrInvalidConfig) {
+		common.Fatal("invalid storage configuration", zap.Error(err))
+	}
+	common.Error("Failed to initialize storage factory", err)
+}
+
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
 	defer cancel()
@@ -638,7 +649,7 @@ func main() {
 	defer kvrocks.Close()
 
 	if err = storage.Init(ctx); err != nil {
-		common.Error("Failed to initialize storage factory", err)
+		handleStorageInitError(err)
 	}
 	defer storage.CloseStorage()
 

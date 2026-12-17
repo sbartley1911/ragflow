@@ -18,12 +18,17 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"ragflow/internal/common"
+	"ragflow/internal/server/config"
+	"ragflow/internal/storage"
 )
 
 func parseArgsForTest(t *testing.T, argv ...string) (*serverArgs, error) {
@@ -142,5 +147,58 @@ func TestMainMigrateReachesConfiguration(t *testing.T) {
 	output, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(output), "initialize configuration") || strings.Contains(string(output), "Usage:") {
 		t.Fatalf("migration did not reach config: %v\n%s", err, output)
+	}
+}
+
+func TestHandleStorageInitConnectErrorContinues(t *testing.T) {
+	// Connect/AWS-load failures must not take the Fatal branch. With a nil
+	// logger, Error is a no-op and Fatal would panic; returning proves the
+	// sentinel check left the historical log-and-continue path.
+	handleStorageInitError(fmt.Errorf("failed to load AWS config: connection refused"))
+}
+
+func TestInvalidStorageConfigStopsStartup(t *testing.T) {
+	const raw = "leak-me-not-xyzzy"
+	if os.Getenv("RAGFLOW_TEST_INVALID_STORAGE_CONFIG") == "1" {
+		os.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+		if err := common.InitLogger("error", common.FileOutput{}, "test"); err != nil {
+			fmt.Fprintf(os.Stderr, "init logger: %v\n", err)
+			os.Exit(2)
+		}
+		_, err := storage.NewS3Storage(context.Background(), config.S3Config{
+			AccessKey:       "access",
+			SecretKey:       "secret",
+			Region:          "us-east-1",
+			AddressingStyle: raw,
+		})
+		if err == nil {
+			fmt.Fprintln(os.Stderr, "NewS3Storage error = nil, want invalid config")
+			os.Exit(2)
+		}
+		handleStorageInitError(fmt.Errorf("failed to create S3 storage: %w", err))
+		os.Exit(2)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestInvalidStorageConfigStopsStartup$")
+	cmd.Env = append(os.Environ(), "RAGFLOW_TEST_INVALID_STORAGE_CONFIG=1", "AWS_EC2_METADATA_DISABLED=true")
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("subprocess exited 0, want non-zero\n%s", output)
+	}
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("subprocess error type %T: %v\n%s", err, err, output)
+	}
+	if exitErr.ExitCode() == 0 {
+		t.Fatalf("exit code 0, want non-zero\n%s", output)
+	}
+	log := string(output)
+	if !strings.Contains(log, "invalid storage configuration") {
+		t.Fatalf("log missing invalid storage configuration line:\n%s", log)
+	}
+	if strings.Contains(log, raw) {
+		t.Fatalf("log contains raw addressing_style value %q:\n%s", raw, log)
 	}
 }

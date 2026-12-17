@@ -153,12 +153,31 @@ versioned S3 buckets. The separate MinIO backend retains version-aware deletion
 where supported and falls back to current keys if version listing returns
 `501 NotImplemented`.
 
-`addressing_style` is applied to the Go AWS SDK client (`UsePathStyle`). Allowed
-values, trimmed and compared case-insensitively: `path` (path-style requests to
-the endpoint), `virtual` (virtual-hosted, `<bucket>.<endpoint>`), `auto` or
-empty (SDK default). Any other value is an error. Garage requires `path`: it
-has no wildcard DNS or `root_domain` in the house deploy, so virtual-hosted
-calls to `<bucket>.<garage-endpoint>` do not resolve.
+`addressing_style` is applied to the Go AWS SDK client (`UsePathStyle`).
+Values are trimmed and compared case-insensitively.
+
+- **Omitted key:** parsed as `path` (the default in
+  `internal/server/config/storage_engine_config.go` before `IsSet`).
+- **Explicit empty** (`addressing_style:` / `""`) or **`auto`:** the SDK
+  default resolver is left unset (`UsePathStyle` is not forced).
+- **`path`:** path-style requests to the endpoint (`UsePathStyle` true).
+- **`virtual`:** virtual-hosted `<bucket>.<endpoint>` (`UsePathStyle` false).
+- Any other value is a configuration error. Startup stops with a non-zero
+  exit. The log names the field `addressing_style` and the allowed values
+  (`path`, `virtual`, `auto`, empty) and does not echo the supplied string.
+
+**Migration:** a virtual-only AWS or MinIO-through-S3 deployment must set
+`addressing_style: virtual` explicitly. Omitting the key is `path`. The
+parent ignored that parser default, so an omitted key previously followed
+the SDK virtual-hosted default.
+
+Garage requires `path`: it has no wildcard DNS or `root_domain` in the house
+deploy, so virtual-hosted calls to `<bucket>.<garage-endpoint>` do not
+resolve.
+
+**Python/botocore difference:** at a custom endpoint, botocore empty/`auto`
+can mean path style. The Go SDK default at a custom `endpoint_url` is
+virtual-hosted. House keeps that rule; empty/`auto` on Go is not path.
 
 ## RAGFlow house image
 
