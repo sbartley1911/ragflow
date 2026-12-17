@@ -54,12 +54,21 @@ snapshot_run_started_at() {
   sed -n 's/^run_started_at=//p' "$1" | head -n1
 }
 
+# collect_evidence.sh writes YYYY-MM-DDTHH:MM:SSZ only. GNU date -d also
+# accepts relative words (now, tomorrow); reject those before parse_epoch.
+is_utc_stamp() {
+  [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]
+}
+
 # Parse a timestamp to epoch seconds. Do not rely on set -e: this helper is
 # used from require_fresh_snapshot, which run.sh calls on the left of ||, so
 # a failing `date` would otherwise leave an empty string and the -lt test
 # would error and fall through.
 parse_epoch() {
   local stamp="$1" epoch rc=0
+  if ! is_utc_stamp "$stamp"; then
+    return 1
+  fi
   epoch=$(date -u -d "$stamp" +%s 2>/dev/null) || rc=$?
   if [ "$rc" -ne 0 ] || [ -z "$epoch" ] || ! [[ "$epoch" =~ ^[0-9]+$ ]]; then
     return 1
@@ -103,8 +112,16 @@ require_fresh_snapshot() {
     return 1
   fi
   local captured_epoch started_epoch
+  if ! is_utc_stamp "$captured"; then
+    echo "$file captured_at=$captured is not a parseable timestamp" >&2
+    return 1
+  fi
   if ! captured_epoch=$(parse_epoch "$captured"); then
     echo "$file captured_at=$captured is not a parseable timestamp" >&2
+    return 1
+  fi
+  if ! is_utc_stamp "$started"; then
+    echo "run start $started is not a parseable timestamp" >&2
     return 1
   fi
   if ! started_epoch=$(parse_epoch "$started"); then
