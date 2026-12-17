@@ -153,6 +153,13 @@ versioned S3 buckets. The separate MinIO backend retains version-aware deletion
 where supported and falls back to current keys if version listing returns
 `501 NotImplemented`.
 
+`addressing_style` is applied to the Go AWS SDK client (`UsePathStyle`). Allowed
+values, trimmed and compared case-insensitively: `path` (path-style requests to
+the endpoint), `virtual` (virtual-hosted, `<bucket>.<endpoint>`), `auto` or
+empty (SDK default). Any other value is an error. Garage requires `path`: it
+has no wildcard DNS or `root_domain` in the house deploy, so virtual-hosted
+calls to `<bucket>.<garage-endpoint>` do not resolve.
+
 ## RAGFlow house image
 
 The root `Dockerfile` builds the patched `house` tree. Its base inputs are
