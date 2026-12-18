@@ -49,7 +49,8 @@ RUN --mount=type=cache,id=ragflow_apt,target=/var/cache/apt,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean && \
     echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache && \
     chmod 1777 /tmp && \
-    apt update && \
+    apt -o Acquire::Retries=5 update && \
+    apt-get -o Acquire::Retries=5 install -y --only-upgrade --no-install-recommends libc6 libc-bin login passwd && \
     apt --no-install-recommends install -y ca-certificates curl vim unzip iproute2 fonts-dejavu fontconfig && \
     mkdir -p /usr/local/share/fonts/truetype/noto && \
     curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
@@ -150,10 +151,10 @@ WORKDIR /ragflow
 ENV GOMODCACHE=/root/.cache/gomod GOCACHE=/root/.cache/gobuild
 
 # Use the current Go 1.27 patch for the server binary. Verify upstream bytes.
-ADD https://go.dev/dl/go1.27.4.linux-amd64.tar.gz /tmp/go1.27.4.linux-amd64.tar.gz
-RUN echo '7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840  /tmp/go1.27.4.linux-amd64.tar.gz' | sha256sum -c - && \
-    rm -rf /usr/local/go && tar -xzf /tmp/go1.27.4.linux-amd64.tar.gz -C /usr/local && \
-    rm /tmp/go1.27.4.linux-amd64.tar.gz && /usr/local/go/bin/go version
+ADD https://go.dev/dl/go1.27.5.linux-amd64.tar.gz /tmp/go1.27.5.linux-amd64.tar.gz
+RUN echo '174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  /tmp/go1.27.5.linux-amd64.tar.gz' | sha256sum -c - && \
+    rm -rf /usr/local/go && tar -xzf /tmp/go1.27.5.linux-amd64.tar.gz -C /usr/local && \
+    rm /tmp/go1.27.5.linux-amd64.tar.gz && /usr/local/go/bin/go version
 ENV PATH=/usr/local/go/bin:$PATH
 
 # Cache Go modules BEFORE copying source (mirrors the Dockerfile_ci fix):
