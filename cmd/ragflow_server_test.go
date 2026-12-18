@@ -18,12 +18,18 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"ragflow/internal/common"
+	"ragflow/internal/server"
+	"ragflow/internal/storage"
 )
 
 func parseArgsForTest(t *testing.T, argv ...string) (*serverArgs, error) {
@@ -142,5 +148,119 @@ func TestMainMigrateReachesConfiguration(t *testing.T) {
 	output, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(output), "initialize configuration") || strings.Contains(string(output), "Usage:") {
 		t.Fatalf("migration did not reach config: %v\n%s", err, output)
+	}
+}
+
+func TestHandleStorageInitConnectErrorContinues(t *testing.T) {
+	// Connect/AWS-load failures must not take the Fatal branch. With a nil
+	// logger, Error is a no-op and Fatal would panic; returning proves the
+	// sentinel check left the historical log-and-continue path.
+	handleStorageInitError(fmt.Errorf("failed to load AWS config: connection refused"))
+}
+
+func TestStorageInitValidYAML(t *testing.T) {
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "service_conf.yaml")
+	yaml := `general:
+  storage_engine: s3
+s3:
+  access_key: access
+  secret_key: secret
+  region_name: us-east-1
+  addressing_style: path
+`
+	if err := os.WriteFile(cfgPath, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Init(cfgPath); err != nil {
+		t.Fatalf("server.Init: %v", err)
+	}
+	if err := storage.Init(t.Context()); err != nil {
+		t.Fatalf("storage.Init valid YAML: %v", err)
+	}
+	if storage.GetStorageFactory().GetStorage() == nil {
+		t.Fatal("storage.Init succeeded with nil factory storage")
+	}
+}
+
+func TestInvalidStorageConfigStopsStartup(t *testing.T) {
+	const raw = "leak-me-not-xyzzy"
+	if os.Getenv("RAGFLOW_TEST_INVALID_STORAGE_CONFIG") == "1" {
+		cfgPath := os.Getenv("RAGFLOW_TEST_CONFIG")
+		if cfgPath == "" {
+			fmt.Fprintln(os.Stderr, "RAGFLOW_TEST_CONFIG is empty")
+			os.Exit(2)
+		}
+		if err := common.InitLogger("error", common.FileOutput{}, "test"); err != nil {
+			fmt.Fprintf(os.Stderr, "init logger: %v\n", err)
+			os.Exit(2)
+		}
+		if err := server.Init(cfgPath); err != nil {
+			fmt.Fprintf(os.Stderr, "server.Init: %v\n", err)
+			os.Exit(2)
+		}
+		err := storage.Init(context.Background())
+		if err == nil {
+			fmt.Fprintln(os.Stderr, "storage.Init error = nil, want invalid config")
+			os.Exit(2)
+		}
+		if !errors.Is(err, storage.ErrInvalidConfig) {
+			fmt.Fprintf(os.Stderr, "storage.Init err = %v, want ErrInvalidConfig\n", err)
+			os.Exit(2)
+		}
+		handleStorageInitError(err)
+		os.Exit(2)
+	}
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "service_conf.yaml")
+	// Invalid style and no credentials, so LoadDefaultConfig would also fail.
+	// Validation must still return ErrInvalidConfig (order pin).
+	yaml := fmt.Sprintf("general:\n  storage_engine: s3\ns3:\n  addressing_style: %q\n", raw)
+	if err := os.WriteFile(cfgPath, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestInvalidStorageConfigStopsStartup$")
+	cmd.Env = append(os.Environ(),
+		"RAGFLOW_TEST_INVALID_STORAGE_CONFIG=1",
+		"RAGFLOW_TEST_CONFIG="+cfgPath,
+		"AWS_EC2_METADATA_DISABLED=true",
+		"AWS_PROFILE=bug255-missing-profile",
+		"AWS_CONFIG_FILE="+filepath.Join(dir, "no-such-aws-config"),
+		"AWS_SHARED_CREDENTIALS_FILE="+filepath.Join(dir, "no-such-aws-creds"),
+		"AWS_ACCESS_KEY_ID=",
+		"AWS_SECRET_ACCESS_KEY=",
+		"AWS_SESSION_TOKEN=",
+	)
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("subprocess exited 0, want 1\n%s", output)
+	}
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("subprocess error type %T: %v\n%s", err, err, output)
+	}
+	if exitErr.ExitCode() != 1 {
+		t.Fatalf("exit code %d, want 1\n%s", exitErr.ExitCode(), output)
+	}
+	log := string(output)
+	if strings.Contains(log, raw) {
+		t.Fatalf("log contains raw addressing_style value %q:\n%s", raw, log)
+	}
+	fatalLines := 0
+	for _, line := range strings.Split(strings.TrimRight(log, "\n"), "\n") {
+		if strings.Contains(line, "\tfatal\t") {
+			fatalLines++
+			if !strings.Contains(line, "invalid storage configuration") {
+				t.Fatalf("fatal line is not the storage-config diagnostic:\n%s", line)
+			}
+		}
+	}
+	if fatalLines != 1 {
+		t.Fatalf("fatal diagnostic lines = %d, want 1\n%s", fatalLines, log)
 	}
 }

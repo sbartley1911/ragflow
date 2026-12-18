@@ -60,6 +60,12 @@ func NewS3Storage(ctx context.Context, config config.S3Config) (*S3Storage, erro
 }
 
 func (s *S3Storage) connect(ctx context.Context) error {
+	// Validate addressing_style before any AWS load so a bad value is always
+	// ErrInvalidConfig, even when LoadDefaultConfig would also fail.
+	pathStyle, err := usePathStyleFromAddressing(s.config.AddressingStyle)
+	if err != nil {
+		return err
+	}
 
 	var opts []func(*s3Config.LoadOptions) error
 
@@ -84,11 +90,6 @@ func (s *S3Storage) connect(ctx context.Context) error {
 		return fmt.Errorf("failed to load AWS config: %w", err)
 	}
 
-	pathStyle, err := usePathStyleFromAddressing(s.config.AddressingStyle)
-	if err != nil {
-		return err
-	}
-
 	// Create S3 client with custom endpoint if provided. Addressing style is
 	// applied in this same Options function so every client connect() builds
 	// (including reconnect) honours addressing_style.
@@ -103,9 +104,14 @@ func (s *S3Storage) connect(ctx context.Context) error {
 	return nil
 }
 
+// ErrInvalidConfig marks a storage configuration-validation failure. Callers
+// distinguish it from network or connect errors with errors.Is.
+var ErrInvalidConfig = errors.New("invalid storage config")
+
 // usePathStyleFromAddressing maps config addressing_style to s3.Options.UsePathStyle.
 // "path" → true; "virtual" → false; "" or "auto" → leave unset (SDK default);
 // any other value is an error. Comparison is case-insensitive after trim.
+// The error names the field and allowed values and never includes the supplied value.
 func usePathStyleFromAddressing(style string) (*bool, error) {
 	switch strings.ToLower(strings.TrimSpace(style)) {
 	case "path":
@@ -117,7 +123,7 @@ func usePathStyleFromAddressing(style string) (*bool, error) {
 	case "", "auto":
 		return nil, nil
 	default:
-		return nil, fmt.Errorf("addressing_style %q is invalid; allowed values are path, virtual, auto, or empty", style)
+		return nil, fmt.Errorf("%w: addressing_style is invalid; allowed values are path, virtual, auto, or empty", ErrInvalidConfig)
 	}
 }
 

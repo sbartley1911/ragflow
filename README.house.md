@@ -153,12 +153,50 @@ versioned S3 buckets. The separate MinIO backend retains version-aware deletion
 where supported and falls back to current keys if version listing returns
 `501 NotImplemented`.
 
-`addressing_style` is applied to the Go AWS SDK client (`UsePathStyle`). Allowed
-values, trimmed and compared case-insensitively: `path` (path-style requests to
-the endpoint), `virtual` (virtual-hosted, `<bucket>.<endpoint>`), `auto` or
-empty (SDK default). Any other value is an error. Garage requires `path`: it
-has no wildcard DNS or `root_domain` in the house deploy, so virtual-hosted
-calls to `<bucket>.<garage-endpoint>` do not resolve.
+`addressing_style` is applied to the Go AWS SDK client (`UsePathStyle`).
+Values are trimmed and compared case-insensitively.
+[`UsePathStyle` true](https://pkg.go.dev/github.com/aws/aws-sdk-go-v2/service/s3@v1.96.4#Options.UsePathStyle)
+forces path style. `UsePathStyle` false *permits* virtual hosting where the
+bucket and endpoint are eligible; it does not guarantee it.
+
+House parsing uses Viper's YAML codec
+([viper v1.18.2 `IsSet`](https://github.com/spf13/viper/blob/v1.18.2/viper.go#L1507),
+[YAML codec](https://github.com/spf13/viper/blob/v1.18.2/internal/encoding/yaml/codec.go#L12)).
+A bare key decodes to null, and `IsSet` treats nil as unset.
+
+- **Omitted key:** parsed as `path` (the default in
+  `internal/server/config/storage_engine_config.go` before `IsSet`).
+- **Bare YAML null** (`addressing_style:` with no value): decodes to nil.
+  `IsSet` treats it as unset, so the value stays `path`. Only a quoted empty
+  string (`addressing_style: ""`) reaches the SDK default.
+- **Quoted empty** (`addressing_style: ""`) or **`auto`:** the SDK default
+  resolver is left unset (`UsePathStyle` is not forced). Virtual hosting is
+  used only when the bucket and endpoint are eligible.
+- **`path`:** path-style requests to the endpoint (`UsePathStyle` true).
+- **`virtual`:** `UsePathStyle` false. Permits virtual-hosted
+  `<bucket>.<endpoint>` when eligible. The SDK still uses a bucket path when
+  virtual hosting is ineligible (a non-DNS-compatible bucket name or an
+  IP-literal endpoint).
+- Any other value is a configuration error. Startup stops with a non-zero
+  exit. The log names the field `addressing_style` and the allowed values
+  (`path`, `virtual`, `auto`, empty) and does not echo the supplied string.
+
+**Migration:** a virtual-only AWS or MinIO-through-S3 deployment must set
+`addressing_style: virtual` explicitly. Omitting the key, or a bare
+`addressing_style:`, is `path`. Parent
+`c287f14d89bea2c4061a10bbfe3c588e9e33895e` already applied that parser
+default through `UsePathStyle`; this change does not migrate addressing
+from that parent.
+
+Garage requires `path`: it has no wildcard DNS or `root_domain` in the house
+deploy, so virtual-hosted calls to `<bucket>.<garage-endpoint>` do not
+resolve.
+
+**Python/botocore difference:** at a custom endpoint, botocore empty/`auto`
+can mean path style. The Go SDK with empty/`auto`/`virtual` at a custom
+`endpoint_url` *permits* virtual hosting when the bucket and endpoint are
+eligible; it does not force it. House keeps that Go SDK rule; empty/`auto`
+on Go is not botocore path-style.
 
 ## RAGFlow house image
 
