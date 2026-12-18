@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -197,7 +198,7 @@ func TestS3AddressingStyleReconnectAndPresign(t *testing.T) {
 			}
 			attachProbeClient(st, client)
 
-			rec.host, rec.path = "", ""
+			rec.reset()
 			_, _ = st.client.PutObject(t.Context(), &s3.PutObjectInput{
 				Bucket: aws.String("kb01"),
 				Key:    aws.String("obj"),
@@ -283,8 +284,7 @@ func TestS3AddressingStyleIneligibleFallsBackToPath(t *testing.T) {
 	t.Run("ip-literal-endpoint", func(t *testing.T) {
 		rec := &addressingProbe{}
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			rec.host = r.Host
-			rec.path = r.URL.Path
+			rec.record(r.Host, r.URL.Path)
 			w.Header().Set("ETag", `"x"`)
 			w.WriteHeader(http.StatusOK)
 		}))
@@ -398,20 +398,21 @@ func attachProbeClient(st *S3Storage, client *http.Client) {
 
 func assertRequestShape(t *testing.T, rec *addressingProbe, endpoint string, wantPathURL bool) {
 	t.Helper()
-	if rec.host == "" {
+	host, path := rec.snapshot()
+	if host == "" {
 		t.Fatal("httptest server recorded no request")
 	}
 	endpointHost := strings.TrimPrefix(strings.TrimPrefix(endpoint, "https://"), "http://")
 	if wantPathURL {
-		if rec.host != endpointHost {
-			t.Fatalf("Host = %q, want endpoint host %q", rec.host, endpointHost)
+		if host != endpointHost {
+			t.Fatalf("Host = %q, want endpoint host %q", host, endpointHost)
 		}
-		if !strings.HasPrefix(rec.path, "/kb01/") {
-			t.Fatalf("URL path = %q, want prefix /kb01/", rec.path)
+		if !strings.HasPrefix(path, "/kb01/") {
+			t.Fatalf("URL path = %q, want prefix /kb01/", path)
 		}
 	} else {
-		if !strings.HasPrefix(rec.host, "kb01.") {
-			t.Fatalf("Host = %q, want prefix kb01.", rec.host)
+		if !strings.HasPrefix(host, "kb01.") {
+			t.Fatalf("Host = %q, want prefix kb01.", host)
 		}
 	}
 }
@@ -442,32 +443,59 @@ func assertPresignShape(t *testing.T, raw, endpoint string, wantPathURL bool) {
 
 func assertPathStyleRequest(t *testing.T, rec *addressingProbe, endpoint, bucket string) {
 	t.Helper()
-	if rec.host == "" {
+	host, path := rec.snapshot()
+	if host == "" {
 		t.Fatal("httptest server recorded no request")
 	}
 	endpointHost := strings.TrimPrefix(strings.TrimPrefix(endpoint, "https://"), "http://")
-	if rec.host != endpointHost {
-		t.Fatalf("Host = %q, want path-style endpoint host %q (SDK fallback for ineligible virtual hosting)", rec.host, endpointHost)
+	if host != endpointHost {
+		t.Fatalf("Host = %q, want path-style endpoint host %q (SDK fallback for ineligible virtual hosting)", host, endpointHost)
 	}
 	wantPrefix := "/" + bucket + "/"
-	if !strings.HasPrefix(rec.path, wantPrefix) {
-		t.Fatalf("URL path = %q, want prefix %s", rec.path, wantPrefix)
+	if !strings.HasPrefix(path, wantPrefix) {
+		t.Fatalf("URL path = %q, want prefix %s", path, wantPrefix)
 	}
 }
 
 func boolPtr(v bool) *bool { return &v }
 
+// addressingProbe records the last httptest request's host and path.
+// Handler writes (server goroutine) and test reads share these fields;
+// an HTTP response on the loopback socket is not a Go happens-before
+// edge. record/snapshot/reset take the same mutex so every server that
+// uses the type (startAddressingProbeServer and the IP-literal probe)
+// is safe. See Go memory model "Happens Before" and "Synchronization"
+// (Mutex): https://go.dev/ref/mem
 type addressingProbe struct {
+	mu   sync.Mutex
 	host string
 	path string
+}
+
+func (p *addressingProbe) record(host, path string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.host = host
+	p.path = path
+}
+
+func (p *addressingProbe) snapshot() (host, path string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.host, p.path
+}
+
+func (p *addressingProbe) reset() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.host, p.path = "", ""
 }
 
 func startAddressingProbeServer(t *testing.T) (endpoint string, client *http.Client, rec *addressingProbe, cleanup func()) {
 	t.Helper()
 	rec = &addressingProbe{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rec.host = r.Host
-		rec.path = r.URL.Path
+		rec.record(r.Host, r.URL.Path)
 		w.Header().Set("ETag", `"x"`)
 		w.WriteHeader(http.StatusOK)
 	}))
