@@ -42,6 +42,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 # Setup apt
 RUN --mount=type=cache,id=ragflow_apt,target=/var/cache/apt,sharing=locked \
+    set -e; \
     if [ "$NEED_MIRROR" == "1" ]; then \
         sed -i 's|https://archive.ubuntu.com/ubuntu|https://mirrors.aliyun.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources; \
         sed -i 's|https://security.ubuntu.com/ubuntu|https://mirrors.aliyun.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources; \
@@ -49,8 +50,16 @@ RUN --mount=type=cache,id=ragflow_apt,target=/var/cache/apt,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean && \
     echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache && \
     chmod 1777 /tmp && \
-    apt -o Acquire::Retries=5 update && \
+    apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update && \
     apt-get -o Acquire::Retries=5 install -y --only-upgrade --no-install-recommends libc6 libc-bin login passwd && \
+    libc6_ver="$(dpkg-query -W -f='${Version}' libc6)" && \
+    libc_bin_ver="$(dpkg-query -W -f='${Version}' libc-bin)" && \
+    login_ver="$(dpkg-query -W -f='${Version}' login)" && \
+    passwd_ver="$(dpkg-query -W -f='${Version}' passwd)" && \
+    { dpkg --compare-versions "$libc6_ver" ge 2.39-0ubuntu8.13 || { echo "BUG-267: libc6 $libc6_ver is below floor 2.39-0ubuntu8.13" >&2; exit 1; }; } && \
+    { dpkg --compare-versions "$libc_bin_ver" ge 2.39-0ubuntu8.13 || { echo "BUG-267: libc-bin $libc_bin_ver is below floor 2.39-0ubuntu8.13" >&2; exit 1; }; } && \
+    { dpkg --compare-versions "$login_ver" ge 1:4.13+dfsg1-4ubuntu3.4 || { echo "BUG-267: login $login_ver is below floor 1:4.13+dfsg1-4ubuntu3.4" >&2; exit 1; }; } && \
+    { dpkg --compare-versions "$passwd_ver" ge 1:4.13+dfsg1-4ubuntu3.4 || { echo "BUG-267: passwd $passwd_ver is below floor 1:4.13+dfsg1-4ubuntu3.4" >&2; exit 1; }; } && \
     apt --no-install-recommends install -y ca-certificates curl vim unzip iproute2 fonts-dejavu fontconfig && \
     mkdir -p /usr/local/share/fonts/truetype/noto && \
     curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
