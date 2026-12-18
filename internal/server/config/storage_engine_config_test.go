@@ -17,6 +17,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/spf13/viper"
@@ -45,6 +46,68 @@ func TestParseS3ConfigAddressingStyle(t *testing.T) {
 			cfg.parseS3Config(v)
 			if got := cfg.GetS3Config().AddressingStyle; got != test.want {
 				t.Fatalf("AddressingStyle = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func TestParseS3ConfigAddressingStyleYAML(t *testing.T) {
+	// Decode real YAML through Viper's YAML codec, not v.Set.
+	// Bare `addressing_style:` is YAML null; viper v1.18.2 IsSet treats nil as
+	// unset (viper.go#L1507, internal/encoding/yaml/codec.go#L12), so the
+	// parser keeps the `path` default. Only a quoted empty string is explicit
+	// empty and reaches the SDK default.
+	for _, test := range []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{
+			name: "omitted key",
+			yaml: "s3:\n  region_name: us-east-1\n",
+			want: "path",
+		},
+		{
+			name: "omitted s3 block",
+			yaml: "{}\n",
+			want: "path",
+		},
+		{
+			name: "bare key YAML null",
+			yaml: "s3:\n  addressing_style:\n",
+			want: "path",
+		},
+		{
+			name: "quoted empty",
+			yaml: "s3:\n  addressing_style: \"\"\n",
+			want: "",
+		},
+		{
+			name: "auto",
+			yaml: "s3:\n  addressing_style: auto\n",
+			want: "auto",
+		},
+		{
+			name: "path",
+			yaml: "s3:\n  addressing_style: path\n",
+			want: "path",
+		},
+		{
+			name: "virtual",
+			yaml: "s3:\n  addressing_style: virtual\n",
+			want: "virtual",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			v := viper.New()
+			v.SetConfigType("yaml")
+			if err := v.ReadConfig(strings.NewReader(test.yaml)); err != nil {
+				t.Fatalf("ReadConfig YAML: %v", err)
+			}
+			cfg := &Config{}
+			cfg.parseS3Config(v)
+			if got := cfg.GetS3Config().AddressingStyle; got != test.want {
+				t.Fatalf("AddressingStyle = %q, want %q (IsSet(s3.addressing_style)=%v)", got, test.want, v.IsSet("s3.addressing_style"))
 			}
 		})
 	}
